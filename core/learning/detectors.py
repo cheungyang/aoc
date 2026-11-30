@@ -201,6 +201,26 @@ def table_agent(table: str, agents: Sequence[str]) -> str:
     return best
 
 
+def trace_agent(trace: Dict[str, Any], fallback: str = "") -> str:
+    """The agent a voice turn's trace is about: the one whose model was answering.
+
+    The voice room opens the trace and stores it under its host, so the trace's
+    own `agent` is the host (`main`) whichever agent you were talking to. The
+    turn's model calls name the agent that made each: the first that isn't the
+    light first call (graphs/voice) is that agent's own model answering. A turn
+    cut off during the light call has only that one, and it's still that agent
+    talking. A turn with no model call (a hook answered, or nothing was heard)
+    is the host's; a trace that names nobody is `fallback`'s, its table's agent.
+    """
+    events = trace.get("events")
+    calls = [e for e in events if isinstance(e, dict) and e.get("kind") == "model_call" and e.get("agent")] \
+        if isinstance(events, list) else []
+    own = [e for e in calls if not e.get("light")]
+    if calls:
+        return str((own or calls)[0]["agent"])
+    return str(trace.get("agent") or fallback)
+
+
 def p90(values: Sequence[float]) -> float:
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(round(0.9 * (len(ordered) - 1))))]
@@ -483,7 +503,7 @@ def session_friction(table: str, agent_id: str, rows: Sequence[Dict[str, Any]]) 
                     said, category = _CUTOFFS[outcome]
                     events.append(FrictionEvent(
                         at=row["created_at"], detector="voice_cutoff", source=table, source_id=str(row["id"]),
-                        agent_id=str(trace.get("agent") or agent_id), session=table, category=category,
+                        agent_id=trace_agent(trace, agent_id), session=table, category=category,
                         evidence=said, evidence_role=SYSTEM, severity=2 if outcome == "stop_cancel" else 1,
                         details={"outcome": outcome}))
         for call, ids in calls.items():
@@ -507,13 +527,14 @@ def session_friction(table: str, agent_id: str, rows: Sequence[Dict[str, Any]]) 
 
 def slow_turns(table: str, agent_id: str, rows: Sequence[Dict[str, Any]],
                usual: Dict[str, float]) -> List[FrictionEvent]:
-    """slow_turn: time to first audio above SLOW_FACTOR × the agent's usual p90."""
+    """slow_turn: time to first audio above SLOW_FACTOR × the usual p90 of the agent that
+    answered (`trace_agent`): a PRO agent's usual is several times a FLASH one's."""
     events = []
     for row in rows:
         if row["entry_type"] != "turn_trace" or row.get("execution_time") is None:
             continue
         trace = _json(row.get("message"))
-        who = str(trace.get("agent") or agent_id)
+        who = trace_agent(trace, agent_id)
         limit = usual.get(who)
         took = float(row["execution_time"])
         if limit is not None and took > T.SLOW_FACTOR * limit:
@@ -628,7 +649,8 @@ def scan(store: LearningStore, since: float, until: float, *, now: Optional[floa
         run("post_edits", lambda: post_edits(turns, vault, now))
 
     try:
-        usual = usual_ttfa(store.trace_times(store.session_tables(now - T.SLOW_HISTORY_S), now - T.SLOW_HISTORY_S))
+        traces = store.trace_times(store.session_tables(now - T.SLOW_HISTORY_S), now - T.SLOW_HISTORY_S)
+        usual = usual_ttfa((trace_agent(trace), seconds) for trace, seconds in traces)
     except Exception as e:
         usual = {}
         result.errors.append(f"usual_ttfa: {type(e).__name__}: {e}")

@@ -5,8 +5,22 @@ between Historical Baseline vs Post-Optimization period.
 
 Every report reads archive.db beside memory.db too: startup moves the archived
 sessions and finished jobs there (SessionStore.archive_inactive).
+
+    python scripts/compare_token_stats.py                  before and after --cutoff
+    python scripts/compare_token_stats.py --voice          the voice baseline, per stage
+    python scripts/compare_token_stats.py --health         model calls per turn, dead ends
+    python scripts/compare_token_stats.py --weekly [N]     the last N complete weeks (8), week by week
+
+--weekly is the trend: token use and voice latency for each complete week,
+Monday to Monday on your clock (TIMEZONE), oldest first, so a change shows as
+it happens. With --discord it is laid out for a channel; script-executor posts
+that on Mondays (agents/script-executor/agent.json, `usage-trend`), with no
+model behind it. `weekly_text` says how to read its tables.
 """
+import bisect
+import json
 import os
+import re
 import sys
 import datetime
 import argparse
@@ -15,7 +29,9 @@ from collections import defaultdict
 # Inject root
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core.storage.sessions import SessionStore  # noqa: E402
+from core.config.models import GOOGLE_TIERS, TIER_ORDER  # noqa: E402
+from core.storage.sessions import ARCHIVED, SessionStore  # noqa: E402
+from core.util.local_time import get_local_timezone  # noqa: E402
 
 # Default cutoff timestamp: Optimization point (2026-08-24T08:40:00-07:00)
 DEFAULT_CUTOFF_TS = 1787585994
@@ -343,6 +359,366 @@ def print_health_stats(since_ts=0, db_path=None):
             print(f"  {agent}: {len(samples)}  e.g. {samples[-1]}")
 
 
+# -- the weekly trend --------------------------------------------------------------
+
+DEFAULT_WEEKS = 8
+# A percentile over fewer samples than this is marked "~": too few to read a change
+# from. It's the floor slow_turn waits for before it trusts an agent's p90
+# (core/learning/thresholds.py SLOW_MIN_SAMPLES).
+MIN_SAMPLES = 20
+# An agent is named as a mover only with this many model calls in both weeks.
+MIN_MOVER_CALLS = 10
+MOVERS = 3
+# The order the by-surface table shows surfaces in; any other follows, by name.
+SURFACE_ORDER = ("voice", "text", "scheduled", "tool", "job")
+NO_SURFACE = "?"       # a token row from before rows were tagged with a surface
+NO_MODEL = "no model"  # a voice turn no agent's model answered: a hook, a switch, the greeting
+_TIER_OF = {GOOGLE_TIERS[name]: name for name in TIER_ORDER}
+_ARCHIVED_AT = re.compile(re.escape(ARCHIVED) + r"(\d+)")
+# What a session table must have for the trend to read it; a hand-built table may not.
+_TREND_COLUMNS = {"entry_type", "from_role", "message", "input_tokens", "output_tokens", "cached_tokens", "created_at"}
+
+
+def _midnight(day, tz):
+    return datetime.datetime.combine(day, datetime.time.min, tzinfo=tz).timestamp()
+
+
+def complete_weeks(now, n, tz):
+    """The last `n` weeks that had ended by `now`, oldest first, as (start, end) epoch seconds.
+
+    Each runs from Monday 00:00 to the next on the `tz` clock, so a week with a
+    daylight-saving change is 167 or 169 hours long. The week `now` is in isn't
+    one of them: half a week next to whole ones reads as a drop.
+    """
+    monday = datetime.datetime.fromtimestamp(now, tz).date()
+    monday -= datetime.timedelta(days=monday.weekday())
+    starts = [_midnight(monday - datetime.timedelta(weeks=back), tz) for back in range(n, -1, -1)]
+    return list(zip(starts, starts[1:]))
+
+
+def _answering_tier(events):
+    """The tier of the model that answered a voice turn: its first model call that
+    isn't the light first call (graphs/voice), which only says the opening line.
+
+    A model id no tier names today -- an older version, a pinned one -- is given
+    as it is, so a model bump shows up as its own column. NO_MODEL when no agent's
+    model was called.
+    """
+    for event in events:
+        if event.get("kind") == "model_call" and not event.get("light"):
+            model = str(event.get("model") or "").removeprefix("models/")
+            return _TIER_OF.get(model, model or NO_MODEL)
+    return NO_MODEL
+
+
+def _new_week(start, end):
+    return {
+        "start": start, "end": end,
+        "calls": 0, "in_tokens": 0, "out_tokens": 0, "cached_weighted": 0.0,
+        "seconds": [],       # each timed model call's seconds
+        "turn_calls": [],    # the model calls of each user turn that made one
+        "surfaces": defaultdict(lambda: [0, 0, 0.0]),   # calls, input tokens, cached input tokens
+        "agents": defaultdict(lambda: [0, 0]),          # calls, input tokens
+        "voice_turns": 0, "no_audio": 0,
+        "ttfa": [], "ttfa_by_tier": defaultdict(list), "first_token": [],   # milliseconds
+        "light_turns": 0, "fallbacks": 0,
+    }
+
+
+def get_weekly_stats(db_path=None, weeks=DEFAULT_WEEKS, now=None, tz=None):
+    """Token use and voice latency for each of the last `weeks` complete weeks, oldest first.
+
+    Tokens come from every surface's `token` rows; a user turn is a user message
+    and the model calls up to the next one, as in the health report, and belongs
+    to the week its message is in. Voice comes from the `turn_trace` rows: which
+    turns reached audio and how fast, by the tier that answered (`_answering_tier`).
+    Message text is never read, only who each message is from.
+
+    Reads memory.db and archive.db; a table archived before the first week began
+    is skipped by its name. Returns None, and says so, when there is no database.
+    """
+    tz = tz or get_local_timezone()
+    now = datetime.datetime.now().timestamp() if now is None else now
+    store = SessionStore(db_path)
+    if not store.exists():
+        print(f"Database not found at {store.path}")
+        return None
+    spans = complete_weeks(now, max(1, int(weeks)), tz)
+    starts = [start for start, _ in spans]
+    since, until = spans[0][0], spans[-1][1]
+    found = [_new_week(start, end) for start, end in spans]
+
+    def week_of(ts):
+        index = bisect.bisect_right(starts, ts) - 1
+        return found[index] if 0 <= index < len(found) else None
+
+    def close(turn):
+        if turn is not None and turn[0]:
+            turn[1]["turn_calls"].append(turn[0])
+
+    agents_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "agents")
+    agent_ids = os.listdir(agents_dir) if os.path.isdir(agents_dir) else []
+    with store.read_only() as conn:
+        for t in store.tables_with_archive(conn):
+            archived = _ARCHIVED_AT.search(t)
+            if archived and int(archived.group(1)) < since:
+                continue
+            columns = set(store.columns(t, conn=conn))
+            if not _TREND_COLUMNS <= columns:
+                continue
+            agent = _agent_for_table(t, agent_ids)
+            # Tables made before these columns were added, and not written since, lack them.
+            seconds = "execution_time" if "execution_time" in columns else "NULL"
+            surface = "surface" if "surface" in columns else "NULL"
+            turn = None  # [model calls, the week its user message is in]
+            for entry_type, role, in_tok, out_tok, cached_pct, took, where, ts in conn.execute(
+                f"""SELECT entry_type, from_role, input_tokens, output_tokens, cached_tokens, {seconds}, {surface},
+                           created_at
+                    FROM "{t}" WHERE entry_type IN ('message', 'token') AND created_at >= ? AND created_at < ?
+                    ORDER BY id""", (since, until)
+            ):
+                week = week_of(ts)
+                if week is None:
+                    continue
+                if entry_type == "token":
+                    in_tok, out_tok = in_tok or 0, out_tok or 0
+                    cached = in_tok * ((cached_pct or 0.0) / 100.0)
+                    week["calls"] += 1
+                    week["in_tokens"] += in_tok
+                    week["out_tokens"] += out_tok
+                    week["cached_weighted"] += cached
+                    if took and took > 0:
+                        week["seconds"].append(took)
+                    row = week["surfaces"][where or NO_SURFACE]
+                    row[0] += 1
+                    row[1] += in_tok
+                    row[2] += cached
+                    row = week["agents"][agent]
+                    row[0] += 1
+                    row[1] += in_tok
+                    if turn is not None:
+                        turn[0] += 1
+                elif role == "user":
+                    close(turn)
+                    turn = [0, week]
+            close(turn)
+            for message, ts in conn.execute(
+                f"""SELECT message, created_at FROM "{t}"
+                    WHERE entry_type = 'turn_trace' AND created_at >= ? AND created_at < ?""", (since, until)
+            ):
+                week = week_of(ts)
+                try:
+                    trace = json.loads(message)
+                except (TypeError, ValueError):
+                    continue
+                if week is None or not isinstance(trace, dict):
+                    continue
+                events = [e for e in trace.get("events") or [] if isinstance(e, dict)]
+                week["voice_turns"] += 1
+                ttfa = trace.get("ttfa_ms")
+                if ttfa is None:
+                    week["no_audio"] += 1
+                else:
+                    week["ttfa"].append(ttfa)
+                    week["ttfa_by_tier"][_answering_tier(events)].append(ttfa)
+                first_token = (trace.get("deltas") or {}).get("first_token")
+                if first_token is not None:
+                    week["first_token"].append(first_token)
+                if any(e.get("kind") == "model_call" and e.get("light") for e in events):
+                    week["light_turns"] += 1
+                week["fallbacks"] += sum(1 for e in events if e.get("kind") == "light_fallback")
+    return {"weeks": found, "timezone": getattr(tz, "key", None) or str(tz), "tz": tz}
+
+
+def _k(n):
+    """16406 -> "16.4k"; under 1,000 as it is."""
+    return f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"
+
+
+def _secs(ms):
+    return f"{ms / 1000:.1f}s"
+
+
+def _rough(text, samples):
+    """`text`, marked "~" when it rests on fewer than MIN_SAMPLES samples; "-" on none."""
+    if not samples:
+        return "-"
+    return f"~{text}" if samples < MIN_SAMPLES else text
+
+
+def _table(headers, rows):
+    """The rows under their headers, columns padded to fit: the first left-aligned, the rest right."""
+    widths = [max(len(str(line[i])) for line in [headers] + rows) for i in range(len(headers))]
+
+    def padded(cells):
+        return " | ".join(str(cell).ljust(width) if i == 0 else str(cell).rjust(width)
+                          for i, (cell, width) in enumerate(zip(cells, widths))).rstrip()
+
+    return [padded(headers), "-+-".join("-" * width for width in widths)] + [padded(row) for row in rows]
+
+
+def _share(part, whole):
+    return 100.0 * part / whole if whole else 0.0
+
+
+def _change(before, after):
+    """`after` against `before`, as "+4.4%"."""
+    return f"{_share(after - before, before):+.1f}%"
+
+
+def weekly_text(stats, discord=False):
+    """The weekly trend as text; "" when no week in it has anything to show.
+
+    Four tables, oldest week first, then the newest week against the one before:
+
+    - tokens on every surface: user turns, model calls, calls per turn, input and
+      output tokens per call, the share of input read from the cache, and seconds
+      per model call. Totals follow how much you used the team; the per-call and
+      per-turn figures are the ones that show a change.
+    - the same by surface: calls, input per call and cache hit.
+    - voice: turns, how many ended with no audio at all (cut off, or nothing to
+      say), and time to first audio and to first token for the turns that got that far.
+    - time to first audio by the tier that answered, with the turns behind it. The
+      week's one figure mostly says which agents you talked to: PRO takes several
+      times as long as FLASH, so read a change within a tier's column.
+
+    Weeks before the first with anything in it are left out. "~" marks a figure
+    from fewer than MIN_SAMPLES samples, "-" one with none. With `discord`, the
+    tables are code blocks under a one-line headline.
+    """
+    if not stats:
+        return ""
+    weeks = list(stats["weeks"])
+    while weeks and not (weeks[0]["calls"] or weeks[0]["voice_turns"]):
+        weeks.pop(0)
+    if not weeks:
+        return ""
+    tz = stats["tz"]
+
+    def day(ts):
+        return datetime.datetime.fromtimestamp(ts, tz).strftime("%b %d")
+
+    def per_call(week):
+        """(input per call, output per call, cache hit %, seconds per call p50) of a week with calls."""
+        return (week["in_tokens"] / week["calls"], week["out_tokens"] / week["calls"],
+                _share(week["cached_weighted"], week["in_tokens"]), _percentile(week["seconds"], 50))
+
+    tokens = []
+    for week in weeks:
+        if not week["calls"]:
+            tokens.append([day(week["start"])] + ["-"] * 7)
+            continue
+        in_call, out_call, cache, _ = per_call(week)
+        turns, timed = week["turn_calls"], week["seconds"]
+        tokens.append([
+            day(week["start"]), f"{len(turns):,}", f"{week['calls']:,}",
+            _rough(f"{_percentile(turns, 50)}, {_percentile(turns, 90)}", len(turns)),
+            _k(in_call), f"{out_call:.0f}", f"{cache:.1f}%",
+            _rough(f"{_percentile(timed, 50):.1f}, {_percentile(timed, 90):.1f}" if timed else "", len(timed)),
+        ])
+    sections = [("Tokens, all surfaces",
+                 _table(["Week of", "Turns", "Calls", "Calls/turn p50,p90", "In/call", "Out/call", "Cache",
+                         "s/call p50,p90"], tokens))]
+
+    seen = {name for week in weeks for name in week["surfaces"]}
+    surfaces = [name for name in SURFACE_ORDER if name in seen] + sorted(seen - set(SURFACE_ORDER))
+    if surfaces:
+        rows = []
+        for week in weeks:
+            cells = []
+            for name in surfaces:
+                calls, in_tok, cached = week["surfaces"].get(name, (0, 0, 0.0))
+                cells.append(f"{calls:,} · {_k(in_tok / calls)} · {_share(cached, in_tok):.0f}%" if calls else "-")
+            rows.append([day(week["start"])] + cells)
+        sections.append(("By surface: model calls · input per call · cache hit", _table(["Week of"] + surfaces, rows)))
+
+    if any(week["voice_turns"] for week in weeks):
+        rows = []
+        for week in weeks:
+            if not week["voice_turns"]:
+                rows.append([day(week["start"])] + ["-"] * 5)
+                continue
+            ttfa, first = week["ttfa"], week["first_token"]
+            light = f"{week['light_turns']:,}" + (f" ({week['fallbacks']} fell back)" if week["fallbacks"] else "")
+            rows.append([
+                day(week["start"]), f"{week['voice_turns']:,}",
+                f"{week['no_audio']:,} ({_share(week['no_audio'], week['voice_turns']):.0f}%)",
+                _rough(f"{_secs(_percentile(ttfa, 50))}, {_secs(_percentile(ttfa, 90))}" if ttfa else "", len(ttfa)),
+                _rough(_secs(_percentile(first, 50)) if first else "", len(first)), light,
+            ])
+        sections.append(("Voice", _table(["Week of", "Turns", "No audio", "First audio p50,p90", "First token p50",
+                                          "Light first calls"], rows)))
+
+        seen = {tier for week in weeks for tier in week["ttfa_by_tier"]}
+        ordered = [tier for tier in TIER_ORDER if tier in seen]
+        ordered += sorted(seen - set(TIER_ORDER) - {NO_MODEL}) + ([NO_MODEL] if NO_MODEL in seen else [])
+        if ordered:
+            rows = []
+            for week in weeks:
+                cells = []
+                for tier in ordered:
+                    values = week["ttfa_by_tier"].get(tier, [])
+                    cells.append(_rough(f"{_secs(_percentile(values, 50))} ({len(values)})" if values else "",
+                                        len(values)))
+                rows.append([day(week["start"])] + cells)
+            sections.append(("First audio p50 by the model that answered (turns)", _table(["Week of"] + ordered, rows)))
+
+    notes = []
+    if len(weeks) >= 2 and weeks[-1]["calls"] and weeks[-2]["calls"]:
+        before, after = weeks[-2], weeks[-1]
+        (in_a, out_a, cache_a, s_a), (in_b, out_b, cache_b, s_b) = per_call(before), per_call(after)
+        parts = [f"input/call {_change(in_a, in_b)}", f"output/call {_change(out_a, out_b)}",
+                 f"cache {cache_b - cache_a:+.1f} pts"]
+        if s_a is not None and s_b is not None:
+            parts.append(f"s/call p50 {s_a:.1f} → {s_b:.1f}")
+        notes.append(f"{day(after['start'])} against {day(before['start'])}: " + " · ".join(parts))
+        if before["voice_turns"] and after["voice_turns"]:
+            parts = [f"no audio {_share(before['no_audio'], before['voice_turns']):.0f}% → "
+                     f"{_share(after['no_audio'], after['voice_turns']):.0f}%"]
+            for tier in TIER_ORDER:
+                was, now = before["ttfa_by_tier"].get(tier, []), after["ttfa_by_tier"].get(tier, [])
+                if len(was) >= MIN_SAMPLES and len(now) >= MIN_SAMPLES:
+                    parts.append(f"{tier} first audio {_secs(_percentile(was, 50))} → {_secs(_percentile(now, 50))}")
+            notes.append("Voice: " + " · ".join(parts))
+        moved = []
+        for agent, (calls, in_tok) in after["agents"].items():
+            old_calls, old_in = before["agents"].get(agent, (0, 0))
+            if calls >= MIN_MOVER_CALLS and old_calls >= MIN_MOVER_CALLS and old_in:
+                moved.append((abs(in_tok / calls - old_in / old_calls) / (old_in / old_calls), agent,
+                              old_in / old_calls, in_tok / calls))
+        if moved:
+            notes.append("Input per call moved most: " + " · ".join(
+                f"{agent} {_k(was)} → {_k(now)} ({_change(was, now)})"
+                for _, agent, was, now in sorted(moved, reverse=True)[:MOVERS]))
+    notes.append(f"~ fewer than {MIN_SAMPLES} samples · - none · first audio and first token count only the turns "
+                 f"that got that far")
+
+    span = f"{day(weeks[0]['start'])} – {day(weeks[-1]['end'] - 1)}"
+    zone = f"weeks start Monday ({stats['timezone']})"
+    lines = []
+    if discord:
+        lines.append(f"📈 **Weekly usage trend** · {span} · {zone}")
+        for title, table in sections:
+            lines += [f"**{title}**", "```"] + table + ["```"]
+    else:
+        lines += ["=" * 85, f"WEEKLY TREND {span} · {zone}", "=" * 85]
+        for title, table in sections:
+            lines += ["", title.upper()] + table
+        lines.append("")
+    return "\n".join(lines + notes)
+
+
+def has_work(ctx):
+    """Scheduler gate for the Monday trend (`--weekly --discord`): it needs a memory.db to read.
+
+    Cheap on purpose, since it runs inside the bot: the scan is the run's own, and
+    a run with nothing to show prints nothing, which posts nothing.
+    """
+    if not SessionStore().exists():
+        return False, "no memory.db yet"
+    return True, "the weekly usage trend"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare historical vs current token usage and latency.")
     parser.add_argument("--cutoff", type=int, default=DEFAULT_CUTOFF_TS, help="Unix timestamp dividing historical from current.")
@@ -354,8 +730,19 @@ def main(argv=None):
                         help="Report model calls per user turn by agent, denied tool permissions and failed load_skill calls.")
     parser.add_argument("--days", type=float, default=None,
                         help="With --voice or --health: look back this many days (--health's default is 7, --voice's all).")
+    parser.add_argument("--weekly", type=int, nargs="?", const=DEFAULT_WEEKS, default=None, metavar="N",
+                        help=f"Report token use and voice latency week by week, for the last N complete weeks "
+                             f"(default {DEFAULT_WEEKS}); weeks start on Monday, local time.")
+    parser.add_argument("--discord", action="store_true",
+                        help="With --weekly: lay the report out for a Discord channel, as the Monday schedule posts it.")
     args = parser.parse_args(argv)
     now = datetime.datetime.now().timestamp()
+
+    if args.weekly is not None:
+        text = weekly_text(get_weekly_stats(weeks=args.weekly), discord=args.discord)
+        if text:
+            print(text)
+        return 0
 
     if args.voice:
         since = args.since or (now - args.days * 86400 if args.days else 0)

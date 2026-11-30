@@ -378,10 +378,11 @@ class LearningStore(Store):
                 (2 * _ENDS, _ENDS, -_ENDS, since, until)).fetchall()
         return [dict(r) for r in rows]
 
-    def trace_times(self, tables: Iterable[str], since: float) -> List[Tuple[str, float]]:
-        """(the trace's agent, seconds to first audio) of every voice turn trace since `since`,
-        in `tables`: the distribution a slow turn is measured against."""
-        out: List[Tuple[str, float]] = []
+    def trace_times(self, tables: Iterable[str], since: float) -> List[Tuple[Dict[str, Any], float]]:
+        """(the trace, seconds to first audio) of every voice turn trace since `since`, in
+        `tables`: the distribution a slow turn is measured against. The trace comes whole:
+        which agent answered is in its events (core/learning/detectors.py `trace_agent`)."""
+        out: List[Tuple[Dict[str, Any], float]] = []
         with self.connect() as conn:
             for table in tables:
                 if not table_exists(conn, table):
@@ -393,6 +394,6 @@ class LearningStore(Store):
                 except sqlite3.OperationalError:  # a table too old to have execution_time
                     continue
                 for row in rows:
-                    agent = _loads(row["message"], {}).get("agent") or ""
-                    out.append((str(agent), float(row["execution_time"])))
+                    trace = _loads(row["message"], {})
+                    out.append((trace if isinstance(trace, dict) else {}, float(row["execution_time"])))
         return out

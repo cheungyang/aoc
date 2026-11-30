@@ -248,7 +248,9 @@ class TestWhatTheDetectorsRead(_StoreTest):
         self.assertTrue(message.endswith("<errors>HTTP 500</errors>"))
         self.assertEqual(len(message), 4000 + len("\n[...]\n") + 4000)
         self.assertEqual(rows[1]["surface"], "voice")
-        self.assertEqual(self.store.trace_times(["ctx_a_b", "ctx_missing"], 0), [("day-planner", 1.5)])
+        # The whole trace, not its `agent`: that is the room's host, and who answered is in its events.
+        self.assertEqual(self.store.trace_times(["ctx_a_b", "ctx_missing"], 0),
+                         [({"agent": "day-planner", "ttfa_ms": 1500}, 1.5)])
 
     def test_archived_at(self):
         self.assertIsNone(archived_at("ctx_a_b"))

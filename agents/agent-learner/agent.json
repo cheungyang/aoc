@@ -50,6 +50,24 @@
         "Weekly friction review: follow the friction_review skill for the recurring patterns in the findings,",
         "hand in a proposal with submit_proposal where prompt text is the cause, and post the review here."
       ]
+    },
+    {
+      "id": "learning-nightly",
+      "priority": "IGNORE",
+      "kind": "script",
+      "channel": "learning-lab",
+      "cron": "0 2 * * *",
+      "script": "learning_nightly.py",
+      "timeout": 1800
+    },
+    {
+      "id": "learning-digest",
+      "priority": "LOW",
+      "label": "the weekly friction digest",
+      "kind": "script",
+      "channel": "learning-lab",
+      "cron": "0 9 * * 1",
+      "script": "learning_digest.py"
     }
   ]
 }

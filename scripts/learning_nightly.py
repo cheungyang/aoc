@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The learning loop's nightly scan: the friction detectors, then the prompt ledger.
 
-Run at 02:00 by script-executor (agents/script-executor/agent.json), after the
+Run at 02:00 as agent-learner's `learning-nightly` script schedule
+(agents/agent-learner/agent.json), with no model, after the
 23:00 dream and the 00:00 sync. It reads the last three days of memory.db
 (thresholds.LOOKBACK_S: a day read twice adds nothing twice, and a missed
 night is caught up), records the new friction_events and one learning_runs row

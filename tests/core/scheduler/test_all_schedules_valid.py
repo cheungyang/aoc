@@ -91,6 +91,31 @@ class TestAllSchedulesValid(unittest.TestCase):
         self.assertEqual(len(reaper), 1)
         self.assertEqual(reaper[0].cron, "*/5 * * * *")
 
+    def test_the_usage_trend_is_posted_on_mondays_in_generals_stats_thread(self):
+        """The weekly token and voice latency trend is a script, with no model behind it, and
+        script-executor's: it isn't an input to the learning analyst (core/learning/README.md)."""
+        specs = load_agent_schedules(
+            "script-executor", load(os.path.join(ROOT, "agents", "script-executor", "agent.json"))
+        ).specs
+        trend = [s for s in specs if isinstance(s, ScriptSchedule) and s.script == "compare_token_stats.py"]
+        self.assertEqual(len(trend), 1)
+        self.assertEqual(trend[0].schedule_id, "script-executor:usage-trend")
+        self.assertEqual(trend[0].steps[0].args, ("--weekly", "8", "--discord"))
+        self.assertEqual(trend[0].cron, "5 9 * * 1")
+        # The thread goes by its name, like `cronjobs` and `dreams`: a Discord id may not
+        # be in a pushed file (tests/test_repo_privacy.py).
+        self.assertEqual((trend[0].channel, trend[0].thread), ("general", "stats"))
+
+    def test_no_other_agent_schedules_the_usage_trend(self):
+        for path in AGENTS:
+            agent_id = os.path.basename(os.path.dirname(path))
+            if agent_id == "script-executor":
+                continue
+            for spec in load_agent_schedules(agent_id, load(path)).specs:
+                if isinstance(spec, ScriptSchedule):
+                    with self.subTest(schedule=spec.schedule_id):
+                        self.assertNotIn("compare_token_stats.py", [step.script for step in spec.steps])
+
 
 class TestSchedulerTestPairing(unittest.TestCase):
     """One test module per `core/scheduler` module, the preconditions package included."""

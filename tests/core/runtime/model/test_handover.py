@@ -17,6 +17,7 @@ from core.runtime.model import handover as handover_module
 from core.runtime.model.handover import (DEADLINE, ERROR, HANDOVER, NO_SPEECH, REFUSED, LightCallFailed,
                                          LightChatModel, OpenerFilter)
 from core.runtime.model.retry import RetryingChatGoogleGenerativeAI
+from core.runtime.observability.log_format import extract_model_name
 from core.runtime.observability.turn_trace import start_turn_trace
 
 OVERLOADED = "503 UNAVAILABLE: The model is overloaded. Please try again later."
@@ -149,6 +150,37 @@ class TestLightChatModel(unittest.IsolatedAsyncioTestCase):
             _chunk("", input_tokens=900, output_tokens=0, total_tokens=900),
             _chunk("<speech>On it.</speech>", input_tokens=0, output_tokens=4, total_tokens=4)))
         self.assertEqual((reply.usage_metadata["input_tokens"], reply.usage_metadata["output_tokens"]), (900, 4))
+
+    # The SDK names the model on a reply's last chunk only (the one with finish_reason), and a
+    # light call stops reading before it: its token rows were logged with model `unknown`.
+    LAST = ChatGenerationChunk(message=AIMessageChunk(
+        content="", response_metadata={"model_name": FLASH_LITE, "finish_reason": "STOP"}))
+
+    def _logged_as(self, reply):
+        """The model name the token row gets (LoggingHandler.on_llm_end)."""
+        return extract_model_name(None, ChatGeneration(message=reply))
+
+    async def test_a_reply_it_stopped_reading_still_names_its_model(self):
+        pulled = []
+        _, reply, _, _, _ = await self._stream(self._streamed(
+            _chunk("<speech>On it.</speech>", input_tokens=900, output_tokens=4, total_tokens=904),
+            "The kitchen light is on.", self.LAST, pulled=pulled))
+        self.assertEqual(len(pulled), 1, "the chunk that names the model was never read")
+        self.assertEqual(self._logged_as(reply), FLASH_LITE)
+
+    async def test_a_line_that_broke_off_names_its_model_too(self):
+        _, reply, _, _, _ = await self._stream(self._streamed("<speech>Let me ch", RuntimeError("connection reset")))
+        self.assertEqual(self._logged_as(reply), FLASH_LITE)
+
+    async def test_a_reply_read_to_its_end_names_its_model_once(self):
+        """Names on two chunks are joined when the chunks are summed: `gemini-...gemini-...`."""
+        last = ChatGenerationChunk(message=AIMessageChunk(
+            content="<speech>On it.</speech>", response_metadata={"model_name": FLASH_LITE, "finish_reason": "STOP"}))
+        for items in ([last], [_chunk("", input_tokens=900, output_tokens=0, total_tokens=900), last]):
+            with self.subTest(chunks=len(items)):
+                _, reply, _, _, _ = await self._stream(self._streamed(*items))
+                self.assertEqual(self._logged_as(reply), FLASH_LITE)
+                self.assertEqual([c["name"] for c in reply.tool_calls], [HANDOVER])
 
     async def test_nothing_to_say_falls_back(self):
         for items in (["It's 4 pm."], ["<speech></speech>It's 4 pm."], []):

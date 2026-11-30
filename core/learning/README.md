@@ -76,7 +76,7 @@ flowchart LR
 | `protected.py` | The behaviours a proposal may never weaken |
 | `core/storage/learning.py` | `LearningStore`: the tables below, plus the SELECT-only reads of other stores' tables that the detectors make |
 | `core/runtime/commands/typed/learn.py` | `!learn` |
-| `scripts/learning_nightly.py`, `scripts/learning_digest.py` | The two schedules (`agents/script-executor/agent.json`) |
+| `scripts/learning_nightly.py`, `scripts/learning_digest.py` | The two script schedules, run with no model (`agents/agent-learner/agent.json`, beside Kaizen's Monday review) |
 
 **Tables** (`core/storage/schemas/learning.sql`, in memory.db): `friction_events`,
 `learning_events`, `prompt_versions`, `prompt_files`, `prompt_ledger`,
@@ -110,8 +110,8 @@ another agent's call.
 | `tool_failure` | ctx_ `Tool Output` rows | `tool_status()` is failed or partial; the evidence is the first error line |
 | `tool_loop` | ctx_ `Tool <name>` rows | The same call twice or more in one turn |
 | `round_trips` | ctx_ token rows | More model calls in one turn than the surface's budget (voice 3, text 6) |
-| `voice_cutoff` | ctx_ turn_trace rows | The turn ended `cancelled` (barge-in), `stop_cancel` ("stop") or `stt_failed` |
-| `slow_turn` | ctx_ turn_trace rows | Time to first audio above 1.5 × the agent's 30-day p90, once it has 20 traces |
+| `voice_cutoff` | ctx_ turn_trace rows | The turn ended `cancelled` (barge-in), `stop_cancel` ("stop") or `stt_failed`. The card is the answering agent's |
+| `slow_turn` | ctx_ turn_trace rows | Time to first audio above 1.5 × the answering agent's 30-day p90, once that agent has 20 traces |
 | `refusal` | learning_events | A refused action. Severity 2 when the same agent and tool were refused within 2 min: it retried |
 | `misroute` | routes, learning_events | A route you labeled "wrong agent"; a spoken "go back" |
 | `explicit_label` | routes, learning_events | Your ❌ on a route; a proactive post you declined or ignored; your 👎 |
@@ -121,6 +121,13 @@ another agent's call.
 
 Every number is in `thresholds.py`. Evidence is scrubbed of secret-shaped
 strings before it's stored (`detectors.scrub`).
+
+**Whose card a voice turn is.** The voice room stores every turn's trace under
+its host (`main`), whichever agent you were talking to. A `voice_cutoff` or
+`slow_turn` card goes to the agent whose model was answering: the turn's first
+model call that isn't the light first call (`detectors.trace_agent`). A turn no
+model answered stays the host's. Each agent's slow turns are measured against
+its own usual, so a PRO agent's long waits don't set the bar for a FLASH one.
 
 **What Phase 0 doesn't read:** `archive.db`. A session archived before the
 bot's last restart has moved there, so a scan reads only what memory.db still
@@ -147,6 +154,24 @@ count of instruction-like lines. Everything is measured as the prompt builder
 loads it. `!learn ledger` shows the change over 30 days. It flags growth past
 10% in a month, and any drop of a quarter from one night to the next: a
 rewrite that lost text is the failure the proposal's §10 warns about.
+
+## Token and latency trends
+
+`scripts/compare_token_stats.py --weekly` reports token use and voice latency
+week by week. script-executor posts it on Mondays in `#general`'s `stats`
+thread, with no model. It is for you, and on purpose not an input to Kaizen:
+
+- Most of what moves it is outside what a proposal may change: the model tier,
+  the light first call, the provider's speed, history and tool results. An
+  agent's own prompt was about 5–28% of a call's input when this was decided
+  (November 2026).
+- The parts prompt text can change already reach Kaizen as cards it can open
+  (`round_trips`, `tool_loop`, `slow_turn`) and as the ledger's alerts.
+- A number the analyst can't move, but can lower by deleting rules, belongs
+  with what judges it, not with what it reads.
+
+Look again once approved proposals are applied: token rows carry
+`prompt_version`, so a proposal's before and after can be measured then.
 
 ## Proposals (Phase 1)
 

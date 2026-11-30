@@ -131,10 +131,23 @@ def _call_id() -> str:
     return f"{HANDOVER}-{uuid.uuid4().hex[:12]}"
 
 
-def _handover_chunk() -> ChatGenerationChunk:
-    # Text-free: the call is the reply's last part, in the stream as in history.
+def _handover_chunk(model: Optional[str] = None) -> ChatGenerationChunk:
+    """The `handover` call, text-free: the call is the reply's last part, in the stream as in history.
+
+    `model` is the light model's name, given when no chunk passed on carried it.
+    The SDK names the model on a reply's last chunk only, and a light call stops
+    reading at `</speech>`, before that chunk: without the name here its token
+    row says `unknown` (core/runtime/observability/log_format.py). Never given
+    twice: summed chunks join their names end to end.
+    """
     call = tool_call_chunk(name=HANDOVER, args="{}", id=_call_id(), index=0)
-    return ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[call]))
+    named = {"model_name": model.removeprefix("models/")} if model else {}
+    return ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[call], response_metadata=named))
+
+
+def _names_model(gen: ChatGenerationChunk) -> bool:
+    """Whether the chunk carries the model's name: the reply's last one does."""
+    return bool((gen.message.response_metadata or {}).get("model_name"))
 
 
 def _with_text(gen: ChatGenerationChunk, text: str) -> ChatGenerationChunk:
@@ -179,6 +192,7 @@ class LightChatModel(RetryingChatGoogleGenerativeAI):
         stream = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
         opener = OpenerFilter()
         carried: Optional[AIMessageChunk] = None  # the usage of chunks with nothing to say yet
+        named = False  # a chunk that went out carried the model's name (`_handover_chunk`)
         try:
             try:
                 gen = await asyncio.wait_for(stream.__anext__(), DEADLINE_S)
@@ -195,6 +209,7 @@ class LightChatModel(RetryingChatGoogleGenerativeAI):
                     if carried is not None:
                         out = ChatGenerationChunk(message=carried + out.message, generation_info=out.generation_info)
                         carried = None
+                    named = named or _names_model(out)
                     yield out
                 else:
                     empty = gen.message.model_copy(update={"content": ""})
@@ -217,7 +232,7 @@ class LightChatModel(RetryingChatGoogleGenerativeAI):
         closing = opener.close()
         if closing:
             yield ChatGenerationChunk(message=AIMessageChunk(content=closing))
-        yield _handover_chunk()
+        yield _handover_chunk(None if named else self.model)
 
     def _first_line(self, result: ChatResult, started: float) -> ChatResult:
         """A whole reply cut to its first <speech> block, with the `handover` call after it."""

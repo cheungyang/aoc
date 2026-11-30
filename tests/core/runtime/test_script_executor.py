@@ -90,6 +90,16 @@ class TestScriptExecutorAgent(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(entry.get("thread"))
 
+    async def test_the_usage_trends_channel_is_hosted(self):
+        """Its thread is found inside #general, so #general has to resolve first."""
+        from core.runtime.foundation.routing import channel_hosts_for
+
+        loader = AgentsLoader()
+        entry = next(s for s in loader.get_agent("script-executor").config["schedules"]
+                     if "compare_token_stats.py" in _scripts_of(s))
+
+        self.assertTrue(channel_hosts_for(entry["channel"], loader))
+
 
 if __name__ == "__main__":
     unittest.main()

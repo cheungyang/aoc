@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The learning loop's weekly friction digest, for #learning-lab.
 
-Run on Monday mornings by script-executor (agents/script-executor/agent.json).
+Run on Monday mornings as agent-learner's `learning-digest` script schedule
+(agents/agent-learner/agent.json).
 It says what the nightly scans found over the week (scripts/learning_nightly.py):
 the frictions and how they compare with the week before, the patterns that
 recur, a few cards for you to label (`!learn label <id>… real|not`), each

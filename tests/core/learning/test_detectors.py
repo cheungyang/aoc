@@ -250,6 +250,56 @@ class TestSessionTables(unittest.TestCase):
         [event] = D.slow_turns("ctx_t", "day-planner", rows, usual)
         self.assertEqual((event.source_id, event.cost_seconds), ("2", 0.6))
 
+    # The voice room opens a turn's trace and stores it under its host, so the trace's own
+    # `agent` is the host whichever agent you were talking to: on the live data, 264
+    # cut-offs and 26 slow turns were all pinned on `main`.
+
+    @staticmethod
+    def _call(agent, **extra):
+        return {"kind": "model_call", "agent": agent, **extra}
+
+    @staticmethod
+    def _host_trace(*events, **fields):
+        return json.dumps({"agent": "main", "events": list(events), **fields})
+
+    def test_a_traces_agent_is_the_one_whose_model_was_answering(self):
+        call = self._call
+        for events, agent in (
+            ([call("goal-setter")], "goal-setter"),
+            ([call("goal-setter", light=True), {"kind": "handover"}, call("goal-setter")], "goal-setter"),
+            ([call("day-planner", light=True)], "day-planner"),      # cut off during its opening line
+            ([call("excursion-planner"), call("main")], "excursion-planner"),  # the first to answer
+            ([{"kind": "cue"}, {"kind": "model_call"}], "main"),     # a call that names no agent
+            ([], "main"),                                            # a hook answered: the host's
+        ):
+            with self.subTest(events=events):
+                self.assertEqual(D.trace_agent({"agent": "main", "events": events}, "note-taker"), agent)
+        self.assertEqual(D.trace_agent({}, "note-taker"), "note-taker", "a trace that names nobody is its table's")
+        self.assertEqual(D.trace_agent({"events": "not a list"}), "")
+
+    def test_a_cut_off_turn_is_the_answering_agents_not_the_hosts(self):
+        call, trace = self._call, self._host_trace
+        rows = [row(1, "turn_trace", trace(call("goal-setter", light=True), call("goal-setter"), outcome="cancelled")),
+                row(2, "turn_trace", trace(call("day-planner"), outcome="stop_cancel")),
+                row(3, "turn_trace", trace(outcome="stt_failed")),  # nothing was heard, so no agent was asked
+                row(4, "turn_trace", trace(call("day-planner")))]   # answered: no card
+        events = D.session_friction("ctx_main_discord_general", "main", rows)
+        self.assertEqual([(e.detector, e.source_id, e.agent_id) for e in events],
+                         [("voice_cutoff", "1", "goal-setter"), ("voice_cutoff", "2", "day-planner"),
+                          ("voice_cutoff", "3", "main")])
+        self.assertTrue(all(e.session == "ctx_main_discord_general" for e in events), "where the episode is read")
+
+    def test_a_slow_turn_is_measured_against_the_answering_agents_own_usual(self):
+        """Pooled under the host, a PRO agent and a FLASH one shared a single p90."""
+        call, trace = self._call, self._host_trace
+        usual = {"goal-setter": 12.0, "note-taker": 2.0}
+        rows = [row(1, "turn_trace", trace(call("note-taker")), execution_time=4.0),    # slow for note-taker
+                row(2, "turn_trace", trace(call("goal-setter")), execution_time=4.0),   # quick for goal-setter
+                row(3, "turn_trace", trace(), execution_time=40.0)]                     # the host has no usual
+        [event] = D.slow_turns("ctx_main_discord_general", "main", rows, usual)
+        self.assertEqual((event.source_id, event.agent_id, event.cost_seconds), ("1", "note-taker", 2.0))
+        self.assertEqual(event.evidence, "4.0 s to first audio (usual p90 2.0 s)")
+
     def test_the_table_s_agent_is_the_longest_id_it_starts_with(self):
         agents = ["graph-worker", "graph-worker-low", "main"]
         self.assertEqual(D.table_agent("ctx_graph_worker_low_job_1a2b3c4d", agents), "graph-worker-low")
@@ -359,6 +409,27 @@ class TestScan(unittest.TestCase):
             result = self.scan()
         self.assertEqual(result.errors, ["corrections: RuntimeError: boom"])
         self.assertEqual(sorted(detectors_of(result.events)), ["refusal", "tool_failure"])
+
+    def test_voice_turns_stored_under_the_host_are_judged_by_the_agent_that_answered(self):
+        """One agent's usual, from its own turns, and its slow turn and cut-off on its own cards."""
+        sessions = SessionStore(self.path)
+        host = "main:discord:general"
+
+        def voice_turn(agent, seconds, **fields):
+            sessions.append_turn_trace(host, {"agent": "main", "ttfa_ms": None if seconds is None else seconds * 1000,
+                                              "events": [{"kind": "model_call", "agent": agent}], **fields})
+
+        for _ in range(T.SLOW_MIN_SAMPLES):
+            voice_turn("note-taker", 2.0)
+            voice_turn("goal-setter", 12.0)
+        voice_turn("note-taker", 9.0)                           # slow for note-taker, quick for goal-setter
+        voice_turn("goal-setter", None, outcome="cancelled")
+
+        result = D.scan(self.store, self.now - HOUR, self.now + 60, now=self.now, agents=["day-planner", "main"])
+
+        self.assertEqual(result.errors, [])
+        voice = sorted((e.detector, e.agent_id) for e in result.events if e.detector in ("slow_turn", "voice_cutoff"))
+        self.assertEqual(voice, [("slow_turn", "note-taker"), ("voice_cutoff", "goal-setter")])
 
     def test_a_muted_detector_s_cards_are_left_out(self):
         self.store.record_friction([{"at": 1.0, "detector": "refusal", "source": "learning_events",
