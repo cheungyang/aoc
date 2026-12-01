@@ -20,8 +20,8 @@ class TestParse(unittest.TestCase):
                          py.Invocation("r.py", ("--x",), confirmed=True, timeout=60))
         self.assertEqual(py.parse("--timeout=5 r.py").timeout, 5)
         self.assertEqual(py.parse("r.py a 'b c'").label, "r.py a b c")
-        # coding_admin.py has a --yes of its own: after the name, it's the script's.
-        invocation = py.parse("coding_admin.py reset 7 --yes")
+        # A script may have a --yes of its own: after the name, it's the script's.
+        invocation = py.parse("admin.py reset 7 --yes")
         self.assertFalse(invocation.confirmed)
         self.assertEqual(invocation.args, ("reset", "7", "--yes"))
 

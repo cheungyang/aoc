@@ -1,4 +1,3 @@
-import os
 from typing import Optional, Dict, Any, List
 from langchain_core.tools import tool
 from core.loaders.graphs_loader import GraphsLoader
@@ -6,34 +5,58 @@ from core.runtime.foundation.jobs import JobManager
 from core.runtime.foundation.context import try_context
 from core.tooling import format_tool_response
 
-def _coding_queue_status() -> str:
-    """The coding graph's status, read from the manifests rather than a checkpoint.
+def _coding_status() -> str:
+    """The coding graph's status, read from coding.db rather than a checkpoint.
 
-    The tick reconciler runs without a checkpointer on purpose: its durable
-    state is the manifest, git and GitHub. So the checkpoint probe above finds
-    nothing for it, and without this the tool would report "no active
-    subgraphs" while a queue full of work was in flight.
+    The tick runs without a checkpointer on purpose: its durable state is
+    coding.db and GitHub. So the checkpoint probe below finds nothing for it,
+    and without this the tool would report "no active subgraphs" while PRs
+    waited on CI, a review or a deploy.
 
-    Each project owns a queue, so this reports all of them, named — one
-    combined list would hide which repository a task belongs to.
+    Each project is reported on its own, named, and only when something is in
+    flight or wrong: its last error, its open PRs, a pending deployment, or a
+    latest deployment that failed.
     """
     try:
-        from graphs.coding.utils.control import status_report
-        from graphs.coding.utils.dag import discover_manifests
+        from core.storage.coding_store import CodingStore
 
-        sections = []
-        for manifest_path in discover_manifests():
-            report = status_report(manifest_path)
-            if not report or report == "The queue is empty.":
-                continue
-            project = os.path.basename(os.path.dirname(manifest_path))
-            sections.append(f"[{project}]\n{report}")
-
-        return "\n\n".join(sections)
+        store = CodingStore()
+        if not store.exists():
+            return ""
+        sections = [_project_status(store, project) for project in store.projects()]
+        return "\n\n".join(section for section in sections if section)
     except Exception:
-        # A missing or malformed manifest must not take down the status of
-        # every other graph.
+        # An unreadable coding.db must not take down the status of every other graph.
         return ""
+
+
+def _project_status(store, project: Dict[str, Any]) -> str:
+    """One project's lines; "" when nothing is in flight or wrong."""
+    slug = project["slug"]
+    lines = [f"  last error: {project['last_error']}"] if project["last_error"] else []
+    for pr in store.prs(slug):
+        if pr["status"] == "needs_human":
+            lines.append(f"  #{pr['number']} \"{pr['title']}\": needs a person, {pr['url']}")
+        elif pr["status"] == "open":
+            lines.append(f"  #{pr['number']} \"{pr['title']}\": ci {pr['ci_state'] or '-'}, "
+                         f"review {pr['review_state'] or '-'}, {pr['url']}")
+    deployments = store.deployments(slug)  # oldest first
+    for deployment in deployments:
+        if deployment["status"] == "pending":
+            lines.append(f"  deployment of {_deployed(deployment)}: pending since {deployment['started_at']}")
+    if deployments and deployments[-1]["status"] == "failed":
+        latest = deployments[-1]
+        lines.append(f"  deployment of {_deployed(latest)} failed: {latest['detail'] or 'no reason recorded'}")
+    if not lines:
+        return ""
+    state = "" if project["enabled"] else " (disabled)"
+    return "\n".join([f"[{slug}]{state}", *lines])
+
+
+def _deployed(deployment: Dict[str, Any]) -> str:
+    """The commit a deployment is of, and the PR that merged it: "4f2a9c1 (#6)"."""
+    pr = f" (#{deployment['pr']})" if deployment["pr"] else ""
+    return f"{deployment['sha'][:7]}{pr}"
 
 
 @tool
@@ -132,11 +155,11 @@ def graph_status(graph_name: Optional[str] = None, channel: Optional[str] = None
         except Exception:
             pass
 
-        coding_queue = ""
+        coding = ""
         if not graph_name or graph_name == "coding":
-            coding_queue = _coding_queue_status()
+            coding = _coding_status()
 
-        if not active_graphs and not running_jobs and not coding_queue:
+        if not active_graphs and not running_jobs and not coding:
             ch_str = f"#{channel_name}" if channel_name else "default channel"
             payload = (
                 f"No active or paused subgraphs found in the current conversation context ({ch_str}).\n"
@@ -159,13 +182,13 @@ def graph_status(graph_name: Optional[str] = None, channel: Optional[str] = None
                 f"directly to the '{gname}' graph via graph_call to resume execution."
             )
 
-        if coding_queue:
+        if coding:
             if lines:
                 lines.append("")
-            lines.append("=== Coding Queue (manifest) ===")
-            lines.append(coding_queue)
-            # There is no interrupt to resume: the queue advances on its own
-            # schedule, and an operator steers it through the manifest.
+            lines.append("=== Coding (coding.db) ===")
+            lines.append(coding)
+            # There is no interrupt to resume: the graph advances on its own
+            # schedule, and an operator steers it through scripts/coding_admin.py.
             lines.append(
                 "  - Routing Guidance: the coding graph advances on a 5-minute tick. "
                 "It is not waiting on a reply here; use scripts/coding_admin.py to steer it."

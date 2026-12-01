@@ -2,112 +2,69 @@
 
 ## coding_attention
 
-The scan behind the `coding-queue-triage` schedule. It reads every project's
-`pkm/wiki/software/<project>/build_request.json` and wakes Elephant only when
-the coding queues need his decision. It runs only on the host that ticks: only
-that host's manifests are current.
+The scan behind the `coding-queue-triage` schedule. It reads `coding.db`,
+where the coding graph's ticks record what they find, and wakes Elephant only
+when the graph needs a person. It runs only on the host that ticks: coding.db
+is that host's own.
 
 What needs Elephant, by kind:
 
-- `halt`: a task the graph halted. Its last error's kind and stage say why.
-- `review_budget`: a halt with review feedback still pending. The review
-  arrived after the implement budget was spent, so the feedback was never
-  worked on.
-- `tick_error`: ticks stop before they claim any task: a preflight that
-  fails, a repository that can't be resolved. The coding scheduler records it
-  at the manifest's top level.
-- `deploy_failed`: the project's deployment failed — the deploy itself, its
-  `deploy` block, or no answer before its timeout. The deploy node records it
-  at the manifest's top level, in `deployment`, until a merge or a `redeploy`
-  asks again.
-- `review_dormant`: a PR awaiting review that the tick stopped checking. A
-  reminder falls due `remind_after_hours` after the tick stopped, then one
-  every `remind_after_hours` (0: never).
+- `tick_failed`: an enabled project's tick fails: no token, GitHub
+  unreachable. The tick records it as the project's `last_error`, with
+  `last_error_at`, and clears it after a tick that works.
+- `merge_refused`: GitHub refused to merge a PR the approver approved and
+  whose `check` is green. The PR stays open, and its `last_reported` starts
+  with `merge-failed:`.
+- `needs_human`: a PR handed to a person.
+- `deploy_failed`: the project's latest deployment failed, or wasn't live
+  within 30 minutes of its merge. A later merge's deployment supersedes it.
 
-Done tasks, tasks you failed or skipped yourself, work the graph is still
-retrying, and a deployment that is pending or live never wake him.
+PRs waiting for CI or for the approver's review never wake him: the tick
+reports those in #software-dev itself.
 
 Each item has an event time: when it happened. It's new when that's later
 than Elephant's last successful check. The scan fires only for new items, so a
-handled halt never wakes him twice. A turn that failed leaves its items new
+handled item never wakes him twice. A turn that failed leaves its items new
 for the next run.
 
-A task halted with review feedback pending is a `review_budget`, and it's new
-until a successful check after its halt:
+A failing tick dates from when the tick recorded it:
 
 ```python
->>> from agents.software_planner.lib.coding_queue import queue_items
->>> rules = {"remind_after_hours": 24, "max_fixes_per_task": 2}
->>> search = {"task_id": "feat_02_search", "status": "halted", "stage": "provisioned",
-...           "attempts": {"implement": 3}, "review_feedback": ["@reviewer: sort the results by date"],
-...           "last_error": {"kind": "llm", "stage": "implement", "at": 1000.0,
-...                          "message": "`feat_02_search` exhausted its implement budget (3/3)."}}
->>> [item] = queue_items({"queue": [search]}, "recipe-box", now=8200.0, rules=rules)
->>> item.kind, item.event_at
-('review_budget', 1000.0)
->>> item.is_new(last_success_at=900.0), item.is_new(last_success_at=1200.0)
+>>> from agents.software_planner.lib.coding_queue import attention_items
+>>> project = {"slug": "example/recipe-box", "enabled": 1,
+...            "last_error": "recipe-box: the tick failed: no token", "last_error_at": "2026-11-18T10:00:00Z"}
+>>> [failing] = attention_items([project], prs=[], deployments=[])
+>>> failing.kind, failing.name, failing.event_at
+('tick_failed', 'example/recipe-box', 1794996000.0)
+>>> failing.is_new(last_success_at=1794992400.0), failing.is_new(last_success_at=1794999600.0)
 (True, False)
 ```
 
-Each halted task also says how many fixes Elephant has made to it, from its
-`planner_fixes`. At `max_fixes_per_task` the finding says the limit is
-reached:
+A PR's item dates from when the tick said it (`reported_at`), and names the
+PR:
 
 ```python
->>> fixed_twice = dict(search, planner_fixes={"count": 2, "log": ["...", "..."]})
->>> queue_items({"queue": [fixed_twice]}, "recipe-box", now=8200.0, rules=rules)[0].at_fix_limit
-True
+>>> refused = {"project": "example/recipe-box", "number": 6, "status": "open", "title": "Show the list",
+...            "url": "https://github.com/example/recipe-box/pull/6", "last_reported": "merge-failed:4f2a9c1",
+...            "reported_at": "2026-11-18T11:00:00Z", "updated_at": "2026-11-18T11:55:00Z"}
+>>> [merge] = attention_items([], prs=[refused], deployments=[])
+>>> merge.kind, merge.name, merge.event_at
+('merge_refused', 'example/recipe-box#6', 1794999600.0)
 ```
 
-A tick error is read from the manifest's top level:
+Only a project's latest deployment counts: once a later merge's deployment
+exists, an earlier failure is history.
 
 ```python
->>> manifest = {"tick_error": {"stage": "preflight", "at": 2000.0,
-...                            "message": "the push identity can't push to example/recipe-box"},
-...             "queue": []}
->>> [(item.kind, item.stage, item.event_at) for item in queue_items(manifest, "recipe-box", now=8200.0, rules=rules)]
-[('tick_error', 'preflight', 2000.0)]
-```
-
-So is a failed deployment. Its stage is the backend, and the finding carries
-the log to read first:
-
-```python
->>> manifest = {"deployment": {"status": "failed", "backend": "github_pages",
-...                            "log_url": "https://github.com/example/recipe-box/actions/runs/42",
-...                            "last_error": {"stage": "deploy", "kind": "deploy", "at": 3000.0,
-...                                           "message": "deploying `4f2a9c1` to GitHub Pages failed: build failed."}},
-...             "queue": []}
->>> [deploy] = queue_items(manifest, "recipe-box", now=8200.0, rules=rules)
->>> deploy.kind, deploy.stage, deploy.event_at
-('deploy_failed', 'github_pages', 3000.0)
->>> deploy.details(now=8200.0)[-1]
-'log: https://github.com/example/recipe-box/actions/runs/42'
-```
-
-The tick stopped checking a PR at hour 0. With `remind_after_hours` 24,
-nothing is due at hour 20, and at hour 50 the latest reminder fell due at
-hour 48:
-
-```python
->>> from agents.software_planner.lib.coding_queue import dormant_event
->>> hour = 3600
->>> print(dormant_event(poll_until=0, now=20 * hour, every_hours=24))
-None
->>> dormant_event(poll_until=0, now=50 * hour, every_hours=24) / hour
-48.0
-```
-
-Every item names the queued tasks that can't start until it's done: its
-dependents, theirs, and so on.
-
-```python
->>> from agents.software_planner.lib.coding_queue import waiting_behind
->>> queue = [{"task_id": "feat_01_data", "status": "awaiting_review"},
-...          {"task_id": "feat_02_list", "status": "queued", "dependencies": ["feat_01_data"]},
-...          {"task_id": "feat_03_page", "status": "queued", "dependencies": ["feat_02_list"]}]
->>> waiting_behind(queue, "feat_01_data")
-('feat_02_list', 'feat_03_page')
+>>> failed = {"project": "example/recipe-box", "sha": "4f2a9c1" + "0" * 33, "pr": 6, "status": "failed",
+...           "started_at": "2026-11-18T09:00:00Z", "finished_at": "2026-11-18T09:30:00Z",
+...           "detail": "not live 30 minutes after the merge"}
+>>> [deploy] = attention_items([], prs=[], deployments=[failed])
+>>> deploy.kind, deploy.details(now=1795003200.0)
+('deploy_failed', ['the deployment of 4f2a9c1 failed 2 h ago:', 'not live 30 minutes after the merge'])
+>>> later = dict(failed, sha="9b1e7d2" + "0" * 33, pr=7, status="pending", started_at="2026-11-18T11:00:00Z")
+>>> attention_items([], prs=[], deployments=[failed, later])
+[]
 ```
 
 The findings carry each new item in full, then the still-open ones in a line
@@ -115,19 +72,15 @@ each:
 
 ```python
 >>> from agents.software_planner.lib.coding_queue import findings
->>> print(findings([item], [], now=8200.0))
+>>> print(findings([merge], [failing], now=1795003200.0))
 New since your last check (1):
-1. recipe-box/feat_02_search · review_budget
-   halted at stage provisioned 2 h ago · attempts: implement 3
-   last error (llm at implement): `feat_02_search` exhausted its implement budget (3/3).
-   review feedback still pending:
-   - @reviewer: sort the results by date
-   fixes so far: 0 of 2
+1. example/recipe-box#6 · merge_refused
+   GitHub refused to merge "Show the list" 1 h ago, though it's approved and green
+   PR: https://github.com/example/recipe-box/pull/6
+<BLANKLINE>
+Still open from before (1):
+- example/recipe-box · tick_failed · 2 h ago: recipe-box: the tick failed: no token
 ```
 
-A waiting PR's finding also gives the `poll_until` value that would reopen
-the tick's check for an hour, so no one has to compute a timestamp.
-
-What it can't read is an issue. On a quiet run the scheduler posts it in
-#software-dev, once per issue per day. On a run with work it rides along in
-the findings: for example, a manifest that isn't valid JSON.
+A coding.db that can't be read fails the check. The scheduler posts that in
+#software-dev, once per issue per day.

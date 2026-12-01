@@ -9,8 +9,9 @@ GitHub Pages that takes three things, which this does in one run:
      every push, in one job that reports to the `github-pages` environment the
      graph's watcher reads. A Vite app is built with `--base=/<repo>/`, so the
      app's own code doesn't change.
-  3. With --project or --manifest: the manifest's `deploy` block, so the graph
-     checks every merge.
+  3. With --project: the project's deploy backend in coding.db, `github_pages`,
+     so the graph follows every merge's deployment. coding.db is the ticking
+     host's own, so run it there; --repo sets the repository up alone.
 
 Then it waits for the first deployment and prints the URL.
 
@@ -23,7 +24,7 @@ refreshes it until someone edits it by hand, then leaves it alone (--force
 replaces it anyway).
 
 Usage:
-    scripts/coding_deploy_setup.py --project NAME [--dry-run] [--no-wait]
+    scripts/coding_deploy_setup.py --project OWNER/NAME|NAME [--dry-run] [--no-wait]
     scripts/coding_deploy_setup.py --repo OWNER/NAME [--dry-run] [--no-wait]
     Overrides: --base PATH  --build CMD  --dist DIR  --timeout SECONDS  --force
 
@@ -61,6 +62,8 @@ GH: Any = None
 WORKFLOW_PATH = ".github/workflows/pages.yml"
 WORKFLOW_FILE = os.path.basename(WORKFLOW_PATH)
 PAGES_ENVIRONMENT = "github-pages"
+# A coding.db project's deploy_backend until one is chosen (scripts/coding_admin.py).
+NO_DEPLOY = "none"
 # Each action's current major version (their latest releases, 2026-11).
 ACTIONS = {
     "checkout": "actions/checkout@v7",
@@ -124,11 +127,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Set a project's GitHub repository up for the coding graph's deploy step."
     )
-    parser.add_argument("--project", default="",
-                        help="The project in pkm/wiki/software/<project>/build_request.json.")
-    parser.add_argument("--manifest", default="", help="The project in this build_request.json.")
-    parser.add_argument("--repo", default="",
-                        help="OWNER/NAME on GitHub: without a manifest, or instead of its repo.slug.")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--project", default="", help="A project in coding.db, by OWNER/NAME or by name.")
+    which.add_argument("--repo", default="", help="OWNER/NAME on GitHub, set up without coding.db.")
     parser.add_argument("--dry-run", action="store_true", help="Only look, and say what would change.")
     parser.add_argument("--no-wait", action="store_true",
                         help="Don't wait for the first deployment to go live.")
@@ -457,8 +458,7 @@ def workflow_state(text: str) -> str:
 class Target:
     slug: str
     project: str
-    manifest_path: str = ""
-    manifest: Dict[str, Any] = field(default_factory=dict)
+    row: Optional[Dict[str, Any]] = None     # its coding.db row, for a --project
 
 
 @dataclass
@@ -472,49 +472,34 @@ class Outcome:
 
 
 def resolve_target(args) -> Tuple[Optional[Target], str]:
-    """The repository to set up, and the manifest that names it if there is one."""
-    from graphs.coding.utils.dag import manifest_path_for_project
-    from graphs.coding.utils.manifest import load_manifest
-    from graphs.coding.utils.repo import get_repo_descriptor
+    """The repository to set up, and its coding.db project for a --project."""
+    if args.repo:
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
+            return None, "--repo must be OWNER/NAME."
+        return Target(slug=args.repo, project=args.repo.partition("/")[2]), ""
+    if not args.project:
+        return None, "Say which project: --project OWNER/NAME (or its name in coding.db) or --repo OWNER/NAME."
+    from core.storage.coding_store import CodingStore
 
-    if args.repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
-        return None, "--repo must be OWNER/NAME."
-    path = ""
-    if args.manifest:
-        path = os.path.abspath(os.path.expanduser(args.manifest))
-    elif args.project:
-        path = manifest_path_for_project(args.project)
-    if not path:
-        if args.repo:
-            return Target(slug=args.repo, project=args.repo.partition("/")[2]), ""
-        return None, "Say which project: --project NAME, --manifest PATH or --repo OWNER/NAME."
-    if not os.path.exists(path):
-        return None, f"No manifest at {path}."
-    try:
-        manifest = load_manifest(path)
-    except ValueError as e:
-        return None, str(e)
-    slug = args.repo or get_repo_descriptor(manifest).get("slug") or ""
-    if not slug:
-        return None, f"{path} names no `repo.slug`: pass --repo OWNER/NAME."
-    return Target(slug=slug, project=str(manifest.get("project_name") or args.project or slug),
-                  manifest_path=path, manifest=manifest), ""
+    store = CodingStore()
+    projects = store.projects() if store.exists() else []
+    row = next((project for project in projects if args.project in (project["slug"], project["name"])), None)
+    if row is None:
+        return None, (f"{args.project} isn't a project in this host's coding.db ({store.path}). Add it with "
+                      "`scripts/coding_admin.py project add OWNER/NAME --approver LOGIN --deploy github_pages`, "
+                      "or set the repository up alone with --repo OWNER/NAME.")
+    return Target(slug=row["slug"], project=row["name"], row=row), ""
 
 
 def chosen_backend(target: Target) -> Tuple[str, str]:
-    """(backend to set up, or why not): the manifest's `deploy.backend`, GitHub Pages by default."""
-    from graphs.coding.utils.deploy import deploy_backend
-
-    name = deploy_backend(target.manifest.get("deploy"))
-    if not name:
+    """(backend to set up, or why not): the project's deploy backend, GitHub Pages when it has none."""
+    name = (target.row or {}).get("deploy_backend") or NO_DEPLOY
+    if name == NO_DEPLOY:
         return "github_pages", ""
-    if name == "none":
-        return "", ("The manifest's `deploy.backend` is `none`: the project asked not to be "
-                    "deployed. Change that first.")
     if name not in SETUPS:
         return "", (f"Setting up `{name}` isn't automated yet (this sets up {', '.join(sorted(SETUPS))}). "
                     "For `github_deployment`, add a workflow job that deploys with "
-                    "`environment: <deploy.environment>`: the graph watches that environment.")
+                    "`environment: <deploy_environment>`: the graph watches that environment.")
     return name, ""
 
 
@@ -635,22 +620,18 @@ def start_workflow(report: Report, slug: str, branch: str, workflow_file: str,
     report.did(f"started {workflow_file}, since its last run came before Pages was on")
 
 
-def ensure_deploy_block(report: Report, target: Target, dry_run: bool) -> None:
-    from graphs.coding.utils import manifest as manifest_store
-    from graphs.coding.utils.deploy import deploy_backend
-
-    if deploy_backend(target.manifest.get("deploy")) == "github_pages":
-        report.ok("`deploy.backend` is `github_pages`: the graph checks every merge")
+def ensure_deploy_backend(report: Report, target: Target, dry_run: bool) -> None:
+    """The project's deploy backend in coding.db, so the graph follows every merge's deployment."""
+    if target.row["deploy_backend"] == "github_pages":
+        report.ok("its deploy backend is `github_pages`: the graph follows every merge's deployment")
         return
     if dry_run:
-        report.would('add `"deploy": {"backend": "github_pages"}` to the manifest')
+        report.would(f"set its deploy backend to `github_pages` (environment `{PAGES_ENVIRONMENT}`)")
         return
-    # Unmigrated, so the write changes this block and nothing else.
-    with manifest_store.locked_manifest(target.manifest_path, migrate=False) as data:
-        block = data.get("deploy") if isinstance(data.get("deploy"), dict) else {}
-        data["deploy"] = {**block, "backend": "github_pages"}
-    report.did(f'added `"deploy": {{"backend": "github_pages"}}` to {os.path.relpath(target.manifest_path)}')
-    report.info("Sync pkm so the ticking host sees it: scripts/sync_git.py --skip-codebase --prefer local")
+    from core.storage.coding_store import CodingStore
+
+    CodingStore().update_project(target.slug, deploy_backend="github_pages", deploy_environment=PAGES_ENVIRONMENT)
+    report.did(f"set its deploy backend to `github_pages` (environment `{PAGES_ENVIRONMENT}`)")
 
 
 async def setup_github_pages(report: Report, target: Target, args) -> Outcome:
@@ -672,9 +653,6 @@ async def setup_github_pages(report: Report, target: Target, args) -> Outcome:
               f"default branch `{branch}`, admin access")
     if repo.get("private"):
         report.warn("Pages on a private repository needs a paid GitHub plan, and the site itself is public")
-    declared = str((target.manifest.get("repo") or {}).get("default_branch") or "")
-    if declared and declared != branch:
-        report.warn(f"the manifest says `{declared}` but GitHub says `{branch}`: the workflow deploys `{branch}`")
 
     try:
         pages = get_or_none(f"repos/{slug}/pages")
@@ -710,9 +688,9 @@ async def setup_github_pages(report: Report, target: Target, args) -> Outcome:
         report.fail(f"GitHub said: {e.message}" + (LOGIN_HINT if e.status in (0, 401) else ""))
         return outcome
 
-    if target.manifest_path:
-        report.section("Manifest")
-        ensure_deploy_block(report, target, args.dry_run)
+    if target.row:
+        report.section("coding.db")
+        ensure_deploy_backend(report, target, args.dry_run)
 
     outcome.ok = not report.failed
     return outcome

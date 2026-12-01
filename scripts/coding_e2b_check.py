@@ -29,6 +29,8 @@ allowed). 1 means it can't, and the ✗ lines say why. 2 is a usage error.
 """
 import argparse
 import asyncio
+import glob
+import json
 import os
 import re
 import shlex
@@ -44,6 +46,11 @@ from _bootstrap import project_root as _project_root  # noqa: E402
 project_root = _project_root()
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
+
+# The per-project manifests of the manifest-driven coding graph, which still
+# hold each project's setup_command and sandbox settings for these checks.
+SOFTWARE_ROOT = os.path.join("pkm", "wiki", "software")
+MANIFEST_FILENAME = "build_request.json"
 
 # The sandbox class and the runner are looked up through these, so a test can
 # hand in fakes without patching the SDK.
@@ -206,9 +213,27 @@ def setup_smells(command: str, smells=None) -> List[str]:
     return [why for pattern, why in (smells or TREE_SMELLS) if pattern.search(command or "")]
 
 
+def manifest_path_for_project(project: str) -> str:
+    """Where a project's manifest is: pkm/wiki/software/<project>/build_request.json."""
+    return os.path.abspath(os.path.join(SOFTWARE_ROOT, project.strip(), MANIFEST_FILENAME))
+
+
+def discover_manifests() -> List[str]:
+    """Every project's manifest, sorted."""
+    return sorted(glob.glob(os.path.join(os.path.abspath(SOFTWARE_ROOT), "*", MANIFEST_FILENAME)))
+
+
+def load_manifest(path: str) -> Dict[str, Any]:
+    """A manifest as written; ValueError when it isn't a JSON object."""
+    with open(path, encoding="utf-8") as f:
+        manifest = json.load(f)
+    if not isinstance(manifest, dict):
+        raise ValueError("it isn't a JSON object")
+    return manifest
+
+
 def check_projects(report: Report, manifest_paths: List[str]) -> None:
     """Each project's backend, and setup commands the sandbox would reject."""
-    from graphs.coding.utils.manifest import load_manifest
     from graphs.coding.utils.sandbox import resolve_backend
     from graphs.coding.utils.sandbox import e2b_runner
 
@@ -345,7 +370,6 @@ def _tail(text: str, lines: int = TAIL_LINES) -> List[str]:
 
 async def smoke(report: Report, manifest_path: str, ref: str, verify: str) -> None:
     """The project's setup (and `verify`) on a GitHub commit, exactly as verify runs it."""
-    from graphs.coding.utils.manifest import load_manifest
     from graphs.coding.utils.repo import get_push_identity, get_repo_descriptor
     from graphs.coding.utils.sandbox import Step
 
@@ -408,8 +432,6 @@ async def smoke(report: Report, manifest_path: str, ref: str, verify: str) -> No
 
 def target_manifests(args) -> Tuple[List[str], Optional[str]]:
     """(manifests to review, the one to smoke-test or None)."""
-    from graphs.coding.utils.dag import discover_manifests, manifest_path_for_project
-
     if args.manifest:
         path = os.path.abspath(os.path.expanduser(args.manifest))
         return [path], path

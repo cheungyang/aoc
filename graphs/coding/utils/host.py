@@ -1,36 +1,27 @@
-"""Which host is ticking, and whether this one is allowed to.
+"""Whether this host may tick, and the switches that stop it.
 
-The coding graph's durable state is the manifest (in the pkm repo, synced by
-git), the task branches on GitHub, and nothing else. That is what lets the
-pipeline move between hosts — the NAS in production, a dev box when you want to
-watch it — but only one host may tick at a time: two hosts writing the same
-manifest would each commit their own copy and the hourly pkm sync would keep
-one of them, silently dropping the other's progress.
-
-*Which* host runs the scheduled tick is already decided elsewhere: the tick is a
+coding.db, the tick lock included, lives in each host's own `sessions/`, so
+only one host may tick: two would each take their own lock and act on the same
+PRs. *Which* host runs the scheduled tick is decided elsewhere: the tick is a
 `script-executor` schedule, and the schedule runner only runs an agent's
 schedules on the host that owns it (`core/channel/discord/ownership.py`,
-switched with `!claim script-executor` / `!release`). What ownership cannot do
-is carry state across the switch — the old host's last manifest writes and
-unpushed work must reach GitHub and pkm before the new host's first tick. The
-switches here bridge that gap:
+switched with `!claim script-executor` / `!release`). Two switches stop a
+host's ticks on top of that:
 
 - The pause file (`sessions/coding_tick.paused`) is the operational one that
-  `coding_admin handoff` sets and `resume` clears. `sessions/` is gitignored, so
-  pausing one host never pauses the other. It also stops manual
+  `coding_admin.py pause` sets and `resume` clears. `sessions/` is gitignored,
+  so pausing one host never pauses the other. It also stops manual
   `coding_tick.py` runs, which ownership does not gate.
 - `CODING_TICK_ENABLED` (environment) is the hard, per-deployment setting. Set it
   to `0` on a host that must never tick.
 
-Leases carry the host name (`nas:tick_ab12cd`), so `status` says *where* a task
-is being worked, and a handoff can tell its own in-flight ticks from another
-host's.
+The tick lock's owner carries the host name (`nas:12345`), so `coding_admin.py
+status` says *where* the tick holding it runs.
 """
 import os
 import socket
 import time
-import uuid
-from typing import Optional, Tuple
+from typing import Tuple
 
 TICK_ENABLED_ENV = "CODING_TICK_ENABLED"
 HOST_NAME_ENV = "CODING_HOST_NAME"
@@ -40,33 +31,15 @@ _FALSY = ("0", "false", "no", "off")
 
 
 def host_name() -> str:
-    """This host's name as it appears in leases. `CODING_HOST_NAME` overrides it.
+    """This host's name as it appears in the tick lock's owner. `CODING_HOST_NAME` overrides it.
 
     The override exists because a container's hostname is its random id, which
     says nothing to a human reading `status`.
     """
     configured = (os.environ.get(HOST_NAME_ENV) or "").strip()
     name = configured or socket.gethostname().split(".")[0] or "host"
-    # `:` separates the host from the tick id in a lease owner.
+    # `:` separates the host from the process id in a lock owner.
     return name.replace(":", "_")
-
-
-def new_lease_owner() -> str:
-    return f"{host_name()}:tick_{uuid.uuid4().hex[:6]}"
-
-
-def owner_host(owner: Optional[str]) -> Optional[str]:
-    """The host part of a lease owner, or None for a legacy owner without one."""
-    if not owner or ":" not in owner:
-        return None
-    return owner.split(":", 1)[0]
-
-
-def is_this_host(owner: Optional[str]) -> bool:
-    """Whether a lease was taken here. A legacy owner (no host) counts as *maybe*,
-    i.e. True, because guessing "not mine" would let a handoff leave a live tick behind."""
-    host = owner_host(owner)
-    return host is None or host == host_name()
 
 
 def pause_file_path() -> str:
@@ -109,32 +82,3 @@ def unpause() -> bool:
         os.remove(path)
         return True
     return False
-
-
-def pkm_dir() -> str:
-    """The pkm checkout the manifests live in (`pkm/wiki/software/...`)."""
-    from graphs.coding.utils.dag import SOFTWARE_ROOT
-    from graphs.coding.utils.repo import project_root
-
-    local = os.path.realpath(os.path.join(project_root(), SOFTWARE_ROOT.split("/")[0]))
-    if os.path.isdir(os.path.join(local, ".git")):
-        return local
-    from core.config.settings import Config
-    return os.path.abspath(os.path.expanduser(Config().pkm_dir))
-
-
-def sync_pkm() -> Tuple[bool, str]:
-    """Commits, pulls and pushes the pkm repo now, instead of at the hourly sync.
-
-    A handoff is only as good as the manifest the other host reads, and the
-    scheduled sync could be up to an hour away.
-    """
-    from core.git.sync import sync_all
-
-    try:
-        result = sync_all(pkm_dir=pkm_dir(), skip_codebase=True)
-    except Exception as e:
-        return False, f"pkm sync failed: {e}"
-    if result.get("success"):
-        return True, "pkm synced."
-    return False, "pkm sync failed: " + "; ".join(result.get("errors") or ["unknown error"])

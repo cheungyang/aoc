@@ -37,7 +37,7 @@ class TestGraphsLoader(unittest.TestCase):
         loader = GraphsLoader()
         overview = loader.get_graphs_overview()
         self.assertIn("<subgraphs_list>", overview)
-        self.assertIn("coding", overview)
+        self.assertIn("content_creation", overview)
         self.assertIn("</subgraphs_list>", overview)
 
     def test_an_agents_own_graph_is_no_subgraph(self):
@@ -46,13 +46,19 @@ class TestGraphsLoader(unittest.TestCase):
         import asyncio
         loader = GraphsLoader()
         self.assertIsNotNone(loader.get_graph("voice"))
-        self.assertTrue(loader.is_subgraph("coding"))
+        self.assertTrue(loader.is_subgraph("content_creation"))
         self.assertFalse(loader.is_subgraph("main"))
         self.assertFalse(loader.is_subgraph("voice"))
         self.assertFalse(loader.is_subgraph("no-such-graph"))
         self.assertNotIn("id:voice", loader.get_graphs_overview())
         result = asyncio.run(graph_call.ainvoke({"graph_name": "voice", "query": "hello"}))
         self.assertIn("'voice' is an agent's own graph, not a subgraph to call", result)
+
+    def test_the_coding_graph_is_run_by_its_tick_never_as_a_subgraph(self):
+        """scripts/coding_tick.py runs graphs/coding while it holds the tick lock."""
+        loader = GraphsLoader()
+        self.assertFalse(loader.is_subgraph("coding"))
+        self.assertNotIn("id:coding", loader.get_graphs_overview())
 
     @patch('core.loaders.tools_loader.ToolsLoader.check_permission')
     def test_get_graphs_overview_agent_permission(self, mock_check_permission):
@@ -62,7 +68,7 @@ class TestGraphsLoader(unittest.TestCase):
         mock_check_permission.return_value = True
         overview = loader.get_graphs_overview(make_context(agent_id="main"))
         self.assertIn("<subgraphs_list>", overview)
-        self.assertIn("coding", overview)
+        self.assertIn("content_creation", overview)
         called_ctx, called_tool = mock_check_permission.call_args[0]
         self.assertEqual(called_ctx.agent_id, "main")
         self.assertEqual(called_tool, "graph_call")

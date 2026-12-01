@@ -1,52 +1,38 @@
+"""The tick's state and the shapes the GitHub client returns."""
+import operator
+import os
+import tempfile
 import unittest
-from graphs.coding.schemas import TaskEnvelope, CodingState, TaskStatus
+from typing import get_type_hints
 
-class TestCodingSchemas(unittest.TestCase):
-    def test_task_envelope_structure(self):
-        task: TaskEnvelope = {
-            "task_id": "TASK-01",
-            "project_name": "demo_project",
-            "feature_name": "window_id",
-            "spec_path": "wiki/software/specs/feature.md",
-            "dependencies": ["TASK-00"],
-            "allowed_files": ["src/feature.py", "tests/test_feature.py"],
-            "verification_command": "pytest tests/test_feature.py",
-            "acceptance_criteria": "Given X When Y Then Z",
-            "status": "in_review",
-            "run_id": "run_8F2A",
-            "branch_name": "feat/demo/TASK-01_run_8F2A",
-            "pr_url": "https://github.com/org/repo/pull/1",
-            "commit_url": "https://github.com/org/repo/commit/sha123",
-            "error_message": None
-        }
-        self.assertEqual(task["task_id"], "TASK-01")
-        self.assertEqual(task["status"], "in_review")
-        self.assertEqual(task["commit_url"], "https://github.com/org/repo/commit/sha123")
-        self.assertEqual(len(task["dependencies"]), 1)
-        self.assertEqual(len(task["allowed_files"]), 2)
+from core.storage.coding_store import CodingStore
+from graphs.coding.schemas import CheckRun, CodingState, Project, PullRequest, Review
 
-    def test_coding_state_structure(self):
-        state: CodingState = {
-            "build_request_path": "pkm/wiki/software/build_request.json",
-            "project_name": "demo_project",
-            "max_concurrency": 1,
-            "queue": [],
-            "run_id": "run_8F2A",
-            "test_run_passed": True,
-            "audit_passed": True,
-            "pr_url": "https://github.com/org/repo/pull/1",
-            "pr_number": 1,
-            "commit_url": "https://github.com/org/repo/commit/sha123",
-            "github_pr_comments": ["Great work, please add comment"],
-            "route": "publish"
-        }
-        self.assertEqual(state["run_id"], "run_8F2A")
-        self.assertTrue(state["test_run_passed"])
-        self.assertTrue(state["audit_passed"])
-        self.assertEqual(state["route"], "publish")
-        self.assertEqual(state["pr_number"], 1)
-        self.assertEqual(state["commit_url"], "https://github.com/org/repo/commit/sha123")
-        self.assertEqual(len(state["github_pr_comments"]), 1)
+
+class TestSchemas(unittest.TestCase):
+
+    def test_the_report_is_added_up_across_nodes(self):
+        """Each node returns only its own lines; LangGraph adds them to the others'."""
+        report = get_type_hints(CodingState, include_extras=True)["report"]
+        self.assertEqual(report.__metadata__, (operator.add,))
+
+    def test_the_state_carries_what_the_nodes_share(self):
+        self.assertEqual(set(get_type_hints(CodingState)),
+                         {"slug", "db_path", "dry_run", "github", "project", "report"})
+
+    def test_a_project_is_a_row_of_the_projects_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CodingStore(os.path.join(tmp, "coding.db"))
+            store.add_project("o/r", "someone")
+            self.assertEqual(set(get_type_hints(Project)), set(store.project("o/r")))
+
+    def test_what_the_client_returns(self):
+        self.assertEqual(set(get_type_hints(PullRequest)),
+                         {"number", "title", "url", "state", "author", "branch", "head_sha", "body", "draft",
+                          "issues", "merged_sha", "merged_by"})
+        self.assertEqual(set(get_type_hints(Review)), {"id", "login", "state", "commit_id"})
+        self.assertEqual(set(get_type_hints(CheckRun)), {"id", "name", "status", "conclusion", "url", "app"})
+
 
 if __name__ == "__main__":
     unittest.main()

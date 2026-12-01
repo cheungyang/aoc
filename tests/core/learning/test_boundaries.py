@@ -48,7 +48,7 @@ class TestTheTrifecta(unittest.TestCase):
         self.assertEqual(violations(GOOD_CONFIG, {**GOOD_TOOLS, "filesystem": refused}), [])
 
     def test_its_filesystem_reaches_only_the_readable_places(self):
-        for path in ("core/", "core/learning/", "graphs/coding/prompts/", "**/*.md", "agents/../core/learning/",
+        for path in ("core/", "core/learning/", "graphs/content_creation/prompts/", "**/*.md", "agents/../core/learning/",
                      "core/prompts/templates_old/", "/etc/", "pkm/vault/"):
             with self.subTest(path):
                 [problem] = violations(GOOD_CONFIG, {**GOOD_TOOLS, "filesystem": {path: ["read"]}})
@@ -103,7 +103,7 @@ class TestWhatItMayPropose(unittest.TestCase):
                      "skills/prompt_experiment/SKILL.md", f"pkm/agents/{ANALYST}/RULES.md",  # the analyst itself
                      "core/learning/protected.py",                     # the evaluator
                      "pkm/agents/day-planner/USER.md", "pkm/agents/day-planner/MEMORY.md",  # the dream's
-                     "pkm/vault/notes.md", "graphs/coding/prompts/coder.md",
+                     "pkm/vault/notes.md", "graphs/content_creation/prompts/draft_copy.md",
                      "agents/../core/learning/gates.py", "../elsewhere/x.md", "/etc/x.md", ""):
             with self.subTest(path):
                 self.assertFalse(proposable(path))
