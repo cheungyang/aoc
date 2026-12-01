@@ -102,13 +102,10 @@ class CheckTestCase(unittest.IsolatedAsyncioTestCase):
         env.start()
         self.addCleanup(env.stop)
         self.manifests = []
-        discover = patch("graphs.coding.utils.dag.discover_manifests",
-                         side_effect=lambda *_a, **_k: list(self.manifests))
-        discover.start()
-        self.addCleanup(discover.stop)
 
         self.module = _load_module()
         self.module.SANDBOX_CLASS = fake_sandbox_class()
+        self.module.discover_manifests = lambda: list(self.manifests)
 
     def write_manifest(self, name, **fields):
         folder = os.path.join(self.tmp.name, name)

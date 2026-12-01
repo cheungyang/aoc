@@ -1,19 +1,9 @@
 {
   "graph_id": "coding",
   "name": "coding",
-  "description": "Runs one reconciliation tick over the coding manifest: provisions a worktree, has a stateless worker implement the task, verifies it, opens a PR, and syncs the review decision from GitHub.",
+  "description": "One coding tick for one project: advances its pending deployments, and watches its agent PRs, merging those the approver approved once their GitHub Actions check is green. Run by scripts/coding_tick.py, which holds the tick lock; never called as a subgraph.",
   "emoji": "💻",
-  "tools": {
-    "bash": {
-      "workspaces/runs": ["execute"],
-      "workspaces/repos": ["execute"],
-      "pkm/workspaces/runs": ["execute"]
-    },
-    "filesystem": {
-      "pkm/wiki/software": ["@write"],
-      "workspaces/runs": ["@write"],
-      "workspaces/repos": ["@write"]
-    }
-  },
+  "subgraph": false,
+  "tools": {},
   "skills": []
 }

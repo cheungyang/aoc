@@ -77,22 +77,21 @@ class TestSkillFiles(unittest.TestCase):
 
     def test_workflow_change_goes_through_the_coding_graph(self):
         text, tools = skill_text("workflow_change"), skill_json("workflow_change")["tools"]
-        for needle in ("graph_call(", "graph_status(", "PR", "RULES.md", "WORKFLOW.md", "real files",
+        for needle in ("graph_status(", "PR", "RULES.md", "WORKFLOW.md", "real files",
                        "Never copy a line from the user's files", "tests/test_repo_privacy.py"):
             self.assertIn(needle, text)
         self.assertNotIn("Copy the lines in", text)
-        self.assertLessEqual({"graph_call", "graph_status"}, set(tools))
-        self.assertEqual(tools["filesystem"]["pkm/wiki/software"], ["@write"], "it writes only the spec and manifest")
+        self.assertIn("graph_status", tools)
+        self.assertEqual(tools["filesystem"]["pkm/wiki/software"], ["@write"], "it writes only the spec")
         self.assertNotIn("agents", [key for key, actions in tools["filesystem"].items() if actions != ["@read"]])
 
-    def test_the_coding_graph_resolves_the_skills_query(self):
-        from graphs.coding.adapters import prepare_input
-
-        query = re.search(r'graph_call\(graph_name="coding", query="([^"]+)"\)', skill_text("workflow_change")).group(1)
-        state = prepare_input(query, caller="agent-designer")
-        self.assertEqual(state["project_name"], "aoc")
-        self.assertTrue(state["build_request_path"].endswith(os.path.join("pkm", "wiki", "software", "aoc",
-                                                                         "build_request.json")))
+    def test_the_change_is_queued_as_a_github_issue_never_in_a_manifest(self):
+        text, tools = skill_text("workflow_change"), skill_json("workflow_change")["tools"]
+        self.assertIn("Queue it as a GitHub issue in `cheungyang/aoc`, labelled `agent:ready`", text)
+        self.assertIn("ask the user to open it", text)
+        self.assertIn("Never write a `build_request.json`", text)
+        self.assertNotIn("graph_call", text)
+        self.assertNotIn("graph_call", tools)
 
     def test_a_new_tool_is_granted_after_its_pr_merges(self):
         """Granted before then, it would be lint's unknown_tool until the merge."""

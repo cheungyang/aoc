@@ -35,9 +35,10 @@ class TestCodingQueueTriageSkill(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertRegex(self.text, rf"(?m)^\| `{kind}`")
 
-    def test_a_fix_is_one_replace_block_never_an_overwrite(self):
-        self.assertIn("`filesystem` `replace_block`", self.text)
-        self.assertIn("Never `overwrite` `build_request.json`", self.text)
+    def test_coding_work_is_queued_as_a_github_issue_never_in_a_manifest(self):
+        self.assertIn("queued as a GitHub issue in the project's repository, labelled `agent:ready`", self.text)
+        self.assertIn("ask the user to open it", self.text)
+        self.assertIn("Never write a `build_request.json`", self.text)
 
     def test_it_writes_nowhere_but_the_software_folder(self):
         self.assertEqual(self.config["tools"]["filesystem"], {"pkm/wiki/software": ["@write"]})

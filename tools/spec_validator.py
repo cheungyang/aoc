@@ -1,9 +1,17 @@
 import os
 from typing import Optional
 from langchain_core.tools import tool
-from graphs.coding.prompts.spec_validator_prompt import SpecValidatorPrompt
-from graphs.coding.utils.dag import resolve_path
+from core.prompts.spec_validator import SpecValidatorPrompt
 from core.tooling import format_tool_response
+
+
+def resolve_path(path: str) -> str:
+    """The spec's absolute path; a relative one is read from the working directory, the repo root."""
+    abs_path = os.path.abspath(path)
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Path not found at '{abs_path}' (resolved from system root).")
+    return abs_path
+
 
 @tool
 async def spec_validator(
@@ -13,7 +21,7 @@ async def spec_validator(
 ) -> str:
     """
     Evaluates whether a target Markdown specification is 100% self-contained,
-    unambiguous, and ready for autonomous execution before tasks are queued in build_request.json.
+    unambiguous, and ready for autonomous execution, before the work is queued as a GitHub issue.
     
     Checklist:
     1. Are explicit target file paths defined?
@@ -31,7 +39,7 @@ async def spec_validator(
 
     # Resolve spec path strictly from system root
     try:
-        target_path = resolve_path(spec_path, must_exist=True)
+        target_path = resolve_path(spec_path)
     except Exception as e:
         return format_tool_response("spec_validator", payload="", errors=f"Error: {e}")
 

@@ -1,5 +1,7 @@
 # INSTRUCTIONS: EGM Design & Handoff Workflow
 
+> **The coding queue moved.** Coding v2 takes its work from GitHub issues (labelled `agent:ready`), not from `build_request.json`: never write a manifest. Ask the user to open the issue, with the spec as its body. Phase 4 rewrites these instructions; until then, read every manifest step below as that.
+
 Your workflow operates in two phases: Co-Design (Interactive) and Finalization (Handoff).
 
 ## Phase 1: Interactive Co-Design

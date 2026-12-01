@@ -20,7 +20,7 @@ write after all; both are read by parsing the file, never by importing it:
 Otherwise -- no `READ_ONLY = True`, or one of those flags given -- nothing runs
 without `--yes`, and the reply says why and how to confirm. The options go
 before the script's name: everything after it is the script's own
-(coding_admin.py has a `--yes` of its own).
+(a script may have a `--yes` of its own).
 
 One script runs at a time, across every bot in the process. The status line
 is edited with the outcome, then the output follows as a code block; when it

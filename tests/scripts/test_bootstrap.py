@@ -152,12 +152,12 @@ class TestPerformsReexec(EnsureInterpreterTestCase):
         self.assertEqual(args[0], venv_python)
 
     def test_it_forwards_the_original_arguments(self):
-        """Dropping these would turn `coding_tick.py --manifest X` into a run
-        against the real manifest."""
-        self._run(["scripts/coding_tick.py", "--manifest", "/tmp/x.json", "--dry-run"])
+        """Dropping these would turn `coding_tick.py --project X --dry-run` into a
+        real tick of every project."""
+        self._run(["scripts/coding_tick.py", "--project", "example/cards", "--dry-run"])
 
         _, args = self.mock_execv.call_args.args
-        self.assertEqual(args[2:], ["--manifest", "/tmp/x.json", "--dry-run"])
+        self.assertEqual(args[2:], ["--project", "example/cards", "--dry-run"])
 
     def test_it_re_execs_the_script_by_absolute_path(self):
         """The re-exec inherits the caller's cwd, which under cron is not the

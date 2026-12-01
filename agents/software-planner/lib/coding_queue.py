@@ -1,87 +1,65 @@
-"""What the coding queues hold that needs Elephant's decision.
+"""What coding.db holds that needs Elephant's attention.
 
-The coding graph records every outcome in the project's manifest
-(pkm/wiki/software/<project>/build_request.json): each task's status, stage
-and last error, and at the top level a `tick_error` for a failure that stops
-ticks before they claim any task and a `deployment` for where the project's
-default branch has got to. The scan (preconditions/coding_attention.py)
-loads each manifest and hands it here: pure functions over the loaded data,
-with the time passed in.
+The coding graph (graphs/coding) records what its ticks find in coding.db
+(core/storage/coding_store.py): each project's last tick failure, each agent
+PR's state, each deployment of a merge. The scan
+(preconditions/coding_attention.py) reads the rows and hands them here: pure
+functions over them, with the time passed in.
 
 Each item has a kind and an event time, when it happened. The scan wakes
 Elephant only for items whose event is newer than his last successful check,
 and briefs him on the others as still open.
 
-    halt            a task the graph halted; its last error says why
-    review_budget   a halt with review feedback still pending: the review
-                    arrived after the implement budget was spent
-    tick_error      ticks stop before they claim any task: preflight, or the
-                    repository
-    deploy_failed   the project's deployment failed: the deploy itself, its
-                    backend's configuration, or no answer before the timeout
-    review_dormant  a PR awaiting review that the tick stopped checking
-                    `remind_after_hours` ago or more; due again every
-                    `remind_after_hours`
+    tick_failed     an enabled project's tick fails: its `last_error`, since
+                    `last_error_at`
+    merge_refused   GitHub refused to merge an approved, green PR, which stays
+                    open: its `last_reported` is merge-failed:<sha>
+    needs_human     a PR handed to a person (status needs_human)
+    deploy_failed   the project's latest deployment failed, or wasn't live in
+                    time
 
-A halted task's item also says how many fixes Elephant has made to it
-(`planner_fixes`) against `max_fixes_per_task`.
-
-Left out: done tasks, tasks the user failed or skipped (status `failed` or
-`blocked`), work still in flight, which the graph retries itself, and a
-deployment still pending or live.
+Left out: PRs waiting for CI or for the approver's review, which the tick
+reports in #software-dev itself, and a failed deployment that a later merge's
+deployment superseded.
 """
 from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence
 
-HALT = "halt"
-REVIEW_BUDGET = "review_budget"
-TICK_ERROR = "tick_error"
+from core.storage.coding_store import parse_utc
+
+TICK_FAILED = "tick_failed"
+MERGE_REFUSED = "merge_refused"
+NEEDS_HUMAN = "needs_human"
 DEPLOY_FAILED = "deploy_failed"
-REVIEW_DORMANT = "review_dormant"
-KINDS = (HALT, REVIEW_BUDGET, TICK_ERROR, DEPLOY_FAILED, REVIEW_DORMANT)
+KINDS = (TICK_FAILED, MERGE_REFUSED, NEEDS_HUMAN, DEPLOY_FAILED)
 
-# The statuses a task waits in until its dependencies are done (graphs/coding/utils/dag.py).
-RUNNABLE_STATUSES = ("queued", "pending")
-# How much of an error and of the review feedback the findings quote.
+# The start of a PR's `last_reported` once GitHub refused its merge (graphs/coding/nodes/watch.py).
+MERGE_FAILED = "merge-failed:"
+# How much of an error the findings quote.
 MESSAGE_CHARS = 600
-FEEDBACK_ITEMS = 5
-FEEDBACK_CHARS = 300
 # How many new items the run's reason names before it counts the rest.
 REASON_ITEMS = 3
 HOUR = 3600
-# How long a reopened check lasts: the tick's own review window (graphs/coding/nodes/publish.py).
-REOPEN_SECONDS = HOUR
+
+Row = Mapping[str, Any]
 
 
 @dataclass(frozen=True)
 class Item:
-    """One thing in a coding queue that needs Elephant (module docstring)."""
-    project: str
+    """One thing in coding.db that needs Elephant (module docstring)."""
+    project: str                         # owner/repo
     kind: str
     event_at: float                      # when it happened, epoch seconds
-    task_id: str = ""                    # empty for a tick error or a deploy: it belongs to the project
-    stage: str = ""                      # the task's stage; a tick error's step; a deploy's backend
-    attempts: str = ""                   # "implement 3, push 1"
-    error: str = ""                      # the last error's kind and stage: "llm at implement"
-    message: str = ""                    # the error's message, clipped
-    feedback: Tuple[str, ...] = ()       # review comments the worker hasn't acted on yet
-    pr_url: str = ""
-    spec_path: str = ""
-    waiting: Tuple[str, ...] = ()        # queued tasks that can't start until this one is done
-    fixes: int = 0                       # Elephant's fixes so far (`planner_fixes`)
-    max_fixes: int = 0                   # `max_fixes_per_task`
-    polling_stopped_at: Optional[float] = None  # a waiting PR's poll_until
-    reopen_until: Optional[float] = None        # the poll_until that would reopen its check
-    log_url: str = ""                    # a failed deploy's log: the workflow run, the deployment
+    pr: int = 0                          # the PR, or the one whose merge a deployment is of; 0 for none
+    title: str = ""                      # the PR's title
+    sha: str = ""                        # the commit a deployment is of
+    message: str = ""                    # what went wrong, clipped
+    url: str = ""                        # the PR's
 
     @property
     def name(self) -> str:
-        """`project/task`, or the project alone for a tick error or a deploy."""
-        return f"{self.project}/{self.task_id}" if self.task_id else self.project
-
-    @property
-    def at_fix_limit(self) -> bool:
-        return self.max_fixes > 0 and self.fixes >= self.max_fixes
+        """`owner/repo#6` for an item about a PR, or the project alone."""
+        return f"{self.project}#{self.pr}" if self.pr else self.project
 
     def is_new(self, last_success_at: Optional[float]) -> bool:
         """Whether it happened after Elephant's last successful check: always, before his first."""
@@ -89,114 +67,42 @@ class Item:
 
     def summary(self, now: float) -> str:
         """The item in one line, for the still-open list."""
-        if self.kind in (TICK_ERROR, DEPLOY_FAILED):
-            first = (self.message.splitlines() or [""])[0]
-            return f"{self.name} · {self.kind} · since {ago(now - self.event_at)} ago ({self.stage}): {_clip(first, 120)}"
-        if self.kind == REVIEW_DORMANT:
-            pr = f" · {self.pr_url}" if self.pr_url else ""
-            return f"{self.name} · {self.kind} · not checked for {ago(now - self._stopped)}{pr}"
-        error = f" ({self.error})" if self.error else ""
-        fixes = f" · fixes {self.fixes} of {self.max_fixes}" if self.fixes else ""
-        return f"{self.name} · {self.kind} · halted {ago(now - self.event_at)} ago{error}{fixes}"
+        if self.kind in (MERGE_REFUSED, NEEDS_HUMAN):
+            what = f'"{self.title}"'
+        else:
+            what = _clip((self.message.splitlines() or [""])[0], 120)
+        return f"{self.name} · {self.kind} · {ago(now - self.event_at)} ago: {what}"
 
     def details(self, now: float) -> List[str]:
         """The item's lines in the findings, when it's new."""
-        if self.kind == TICK_ERROR:
-            lines = [f"ticks stop at {self.stage or 'an unknown step'} before claiming any task, "
-                     f"since {ago(now - self.event_at)} ago:"]
-            return lines + self.message.splitlines()
+        when = ago(now - self.event_at)
+        if self.kind == TICK_FAILED:
+            return [f"its tick fails, since {when} ago:", *self.message.splitlines()]
         if self.kind == DEPLOY_FAILED:
-            kind = f" ({self.error})" if self.error else ""
-            lines = [f"the deployment to {self.stage or 'its backend'} failed {ago(now - self.event_at)} ago{kind}:"]
-            lines += self.message.splitlines()
-            return lines + ([f"log: {self.log_url}"] if self.log_url else [])
-        if self.kind == REVIEW_DORMANT:
-            lines = [f"awaiting review; the tick stopped checking it {ago(now - self._stopped)} ago"]
+            return [f"the deployment of {self.sha[:7]} failed {when} ago:", *self.message.splitlines()]
+        if self.kind == MERGE_REFUSED:
+            first = f'GitHub refused to merge "{self.title}" {when} ago, though it\'s approved and green'
         else:
-            attempts = f" · attempts: {self.attempts}" if self.attempts else ""
-            lines = [f"halted at stage {self.stage or 'unknown'} {ago(now - self.event_at)} ago{attempts}"]
-            message = self.message.splitlines()
-            if message:
-                lines.append(f"last error ({self.error or 'unclassified'}): {message[0]}")
-                lines += [f"  {line}" for line in message[1:]]
-            else:
-                lines.append("last error: none recorded")
-            if self.feedback:
-                lines.append("review feedback still pending:")
-                lines += [f"- {comment}" for comment in self.feedback]
-        if self.pr_url:
-            lines.append(f"PR: {self.pr_url}")
-        if self.spec_path:
-            lines.append(f"spec: {self.spec_path}")
-        if self.waiting:
-            lines.append(f"waiting behind it: {', '.join(self.waiting)}")
-        if self.kind in (HALT, REVIEW_BUDGET):
-            limit = "fix limit reached" if self.at_fix_limit else "fixes so far"
-            lines.append(f"{limit}: {self.fixes} of {self.max_fixes}")
-        if self.reopen_until is not None:
-            lines.append(f"reopen value: poll_until {int(self.reopen_until)} (an hour from this check)")
-        return lines
-
-    @property
-    def _stopped(self) -> float:
-        return self.polling_stopped_at if self.polling_stopped_at is not None else self.event_at
+            first = f'"{self.title}" was handed to a person {when} ago'
+        return [first, f"PR: {self.url}"] if self.url else [first]
 
 
-def queue_items(manifest: Mapping[str, Any], project: str, now: float, rules: Mapping[str, Any]) -> List[Item]:
-    """What in one project's manifest needs Elephant: its tick error and failed deploy first, then its tasks in queue order.
+def attention_items(projects: Sequence[Row], prs: Sequence[Row], deployments: Sequence[Row]) -> List[Item]:
+    """What in coding.db needs Elephant: tick failures, then PRs, then failed deployments.
 
-    `rules` holds `remind_after_hours` and `max_fixes_per_task` (lib/rules.py).
+    The rows are coding.db's, as CodingStore returns them: its projects, PRs and deployments.
     """
-    items: List[Item] = []
-    for project_item in (_tick_error(manifest, project), _deploy_failed(manifest, project)):
-        if project_item is not None:
-            items.append(project_item)
-    queue = tasks(manifest)
-    for task in queue:
-        status = task.get("status")
-        if status == "halted":
-            items.append(_halted(task, project, queue, int(rules["max_fixes_per_task"])))
-        elif status == "awaiting_review":
-            stopped = _number(task.get("poll_until"))
-            due = dormant_event(stopped, now, rules["remind_after_hours"])
-            if due is not None:
-                items.append(_dormant(task, project, queue, due, stopped, now))
+    items = [_tick_failed(project) for project in projects if project["enabled"] and project["last_error"]]
+    items += [item for item in map(_pr_item, prs) if item is not None]
+    items += [_deploy_failed(deployment) for deployment in latest_deployments(deployments)
+              if deployment["status"] == "failed"]
     return items
 
 
-def dormant_event(poll_until: Optional[float], now: float, every_hours: float) -> Optional[float]:
-    """When the latest reminder about a PR the tick stopped checking fell due; None before the first.
-
-    The first falls due `every_hours` after `poll_until`, when the tick stopped
-    checking the PR, and another every `every_hours` after that (0: never).
-    Without a `poll_until` the tick still checks the PR on every run, so none
-    falls due.
-    """
-    if poll_until is None or every_hours <= 0:
-        return None
-    step = every_hours * HOUR
-    first = poll_until + step
-    if now < first:
-        return None
-    return first + ((now - first) // step) * step
-
-
-def waiting_behind(queue: Sequence[Mapping[str, Any]], task_id: str) -> Tuple[str, ...]:
-    """The queued tasks that can't start until `task_id` is done: its dependents, theirs, and so on."""
-    blocked = {task_id}
-    waiting: List[str] = []
-    changed = True
-    while changed:
-        changed = False
-        for task in queue:
-            other = task.get("task_id")
-            if other in blocked or task.get("status") not in RUNNABLE_STATUSES:
-                continue
-            if any(dependency in blocked for dependency in task.get("dependencies") or []):
-                blocked.add(other)
-                waiting.append(str(other))
-                changed = True
-    return tuple(waiting)
+def latest_deployments(deployments: Sequence[Row]) -> List[Row]:
+    """Each project's latest deployment: the one no later merge has superseded."""
+    latest = {deployment["project"]: deployment for deployment in sorted(deployments, key=lambda d: d["started_at"])}
+    return list(latest.values())
 
 
 def describe(new: Sequence[Item]) -> str:
@@ -218,12 +124,6 @@ def findings(new: Sequence[Item], still_open: Sequence[Item], now: float) -> str
     return "\n".join(lines)
 
 
-def tasks(manifest: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    """The manifest's queue entries that name a task."""
-    queue = manifest.get("queue") if isinstance(manifest, Mapping) else None
-    return [task for task in (queue or []) if isinstance(task, Mapping) and task.get("task_id")]
-
-
 def ago(seconds: float) -> str:
     """A span of time in words: "40 min", "5 h", "3 d"."""
     seconds = max(0.0, float(seconds))
@@ -234,116 +134,32 @@ def ago(seconds: float) -> str:
     return f"{int(seconds // (24 * HOUR))} d"
 
 
-def _tick_error(manifest: Mapping[str, Any], project: str) -> Optional[Item]:
-    error = manifest.get("tick_error") if isinstance(manifest, Mapping) else None
-    if not isinstance(error, Mapping):
+def _tick_failed(project: Row) -> Item:
+    return Item(project=project["slug"], kind=TICK_FAILED, event_at=_epoch(project.get("last_error_at")),
+                message=_clip(project["last_error"].strip(), MESSAGE_CHARS))
+
+
+def _pr_item(pr: Row) -> Optional[Item]:
+    """The PR's item: handed to a person, or open with its merge refused; None otherwise."""
+    if pr["status"] == "needs_human":
+        kind = NEEDS_HUMAN
+    elif pr["status"] == "open" and pr["last_reported"].startswith(MERGE_FAILED):
+        kind = MERGE_REFUSED
+    else:
         return None
-    message = str(error.get("message") or "").strip()
-    if not message:
-        return None
-    return Item(project=project, kind=TICK_ERROR, event_at=_number(error.get("at")) or 0.0,
-                stage=str(error.get("stage") or ""), message=_clip(message, MESSAGE_CHARS))
+    return Item(project=pr["project"], kind=kind, event_at=_epoch(pr.get("reported_at") or pr["updated_at"]),
+                pr=pr["number"], title=pr["title"], url=pr["url"])
 
 
-def _deploy_failed(manifest: Mapping[str, Any], project: str) -> Optional[Item]:
-    """The project's deployment, when it failed; it stays failed until a merge or `redeploy` asks again."""
-    deployment = manifest.get("deployment") if isinstance(manifest, Mapping) else None
-    if not isinstance(deployment, Mapping) or deployment.get("status") != "failed":
-        return None
-    error = deployment.get("last_error")
-    error = error if isinstance(error, Mapping) else {}
-    return Item(
-        project=project,
-        kind=DEPLOY_FAILED,
-        event_at=_number(error.get("at")) or _number(deployment.get("updated_at")) or 0.0,
-        stage=str(deployment.get("backend") or ""),
-        error=str(error.get("kind") or ""),
-        message=_clip(str(error.get("message") or "no reason recorded").strip(), MESSAGE_CHARS),
-        log_url=str(deployment.get("log_url") or ""),
-    )
+def _deploy_failed(deployment: Row) -> Item:
+    return Item(project=deployment["project"], kind=DEPLOY_FAILED, event_at=_epoch(deployment.get("finished_at")),
+                pr=deployment.get("pr") or 0, sha=deployment["sha"],
+                message=_clip((deployment.get("detail") or "no reason recorded").strip(), MESSAGE_CHARS))
 
 
-def _halted(task: Mapping[str, Any], project: str, queue: Sequence[Mapping[str, Any]], max_fixes: int) -> Item:
-    error = _last_error(task)
-    feedback = _feedback(task)
-    kind = REVIEW_BUDGET if feedback and error.get("kind") == "llm" else HALT
-    return Item(
-        project=project,
-        kind=kind,
-        event_at=_number(error.get("at")) or _number(task.get("updated_at")) or 0.0,
-        task_id=str(task["task_id"]),
-        stage=str(task.get("stage") or ""),
-        attempts=_attempts(task),
-        error=" at ".join(str(part) for part in (error.get("kind"), error.get("stage")) if part),
-        message=_clip(str(error.get("message") or "").strip(), MESSAGE_CHARS),
-        feedback=feedback,
-        pr_url=str(task.get("pr_url") or ""),
-        spec_path=str(task.get("spec_path") or ""),
-        waiting=waiting_behind(queue, str(task["task_id"])),
-        fixes=_fixes(task),
-        max_fixes=max_fixes,
-    )
-
-
-def _dormant(task: Mapping[str, Any], project: str, queue: Sequence[Mapping[str, Any]], due: float,
-             stopped: Optional[float], now: float) -> Item:
-    return Item(
-        project=project,
-        kind=REVIEW_DORMANT,
-        event_at=due,
-        task_id=str(task["task_id"]),
-        stage=str(task.get("stage") or ""),
-        pr_url=str(task.get("pr_url") or ""),
-        spec_path=str(task.get("spec_path") or ""),
-        waiting=waiting_behind(queue, str(task["task_id"])),
-        polling_stopped_at=stopped,
-        reopen_until=now + REOPEN_SECONDS,
-    )
-
-
-def _last_error(task: Mapping[str, Any]) -> Mapping[str, Any]:
-    error = task.get("last_error")
-    return error if isinstance(error, Mapping) else {}
-
-
-def _attempts(task: Mapping[str, Any]) -> str:
-    attempts = task.get("attempts")
-    if not isinstance(attempts, Mapping):
-        return ""
-    return ", ".join(f"{stage} {count}" for stage, count in sorted(attempts.items()) if _whole(count) and count)
-
-
-def _fixes(task: Mapping[str, Any]) -> int:
-    record = task.get("planner_fixes")
-    count = record.get("count") if isinstance(record, Mapping) else None
-    return count if _whole(count) and count > 0 else 0
-
-
-def _feedback(task: Mapping[str, Any]) -> Tuple[str, ...]:
-    raw = task.get("review_feedback")
-    if isinstance(raw, str):
-        raw = [raw]
-    if not isinstance(raw, list):
-        return ()
-    comments = [" ".join(str(comment).split()) for comment in raw]
-    comments = [comment for comment in comments if comment]
-    kept = [_clip(comment, FEEDBACK_CHARS) for comment in comments[:FEEDBACK_ITEMS]]
-    if len(comments) > FEEDBACK_ITEMS:
-        kept.append(f"... and {len(comments) - FEEDBACK_ITEMS} more")
-    return tuple(kept)
-
-
-def _whole(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _number(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+def _epoch(text: Optional[str]) -> float:
+    """A time coding.db wrote, in epoch seconds; 0 when there is none."""
+    return parse_utc(text).timestamp() if text else 0.0
 
 
 def _clip(text: str, limit: int) -> str:

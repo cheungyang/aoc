@@ -253,6 +253,12 @@ class Config:
     # survives `reset()`, unlike an override.
     memory_db_path = Setting("MEMORY_DB_PATH", os.path.join(workspace_root, "sessions", "memory.db"))
 
+    # The coding graph's SQLite file (core/storage/coding_store.py): its projects,
+    # the agent PRs it watches, deployments and the tick lock.
+    #
+    # Tests point it elsewhere with CODING_DB_PATH, like MEMORY_DB_PATH.
+    coding_db_path = Setting("CODING_DB_PATH", os.path.join(workspace_root, "sessions", "coding.db"))
+
     projects_dir = Setting("PROJECTS_DIR", lambda config: os.path.join(config.pkm_dir, "vault", "projects"))
     knowledge_db_path = Setting("KNOWLEDGE_DB_PATH", lambda config: os.path.expanduser("~/pkm/.lancedb"))
 

@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, unquote
 
 import yaml
 
+from core.storage.coding_store import CodingStore
 from graphs.coding.utils.deploy import DeployStatus
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -184,15 +185,14 @@ class SetupTestCase(unittest.IsolatedAsyncioTestCase):
         self.module.POLL_SECONDS = 0
         self.watcher = FakeWatcher(DeployStatus("pending", detail="building"), DeployStatus("live", url=URL))
         self.module.make_watcher = lambda: self.watcher
+        environ = patch.dict(os.environ, {"CODING_DB_PATH": os.path.join(self.tmp.name, "coding.db")})
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.store = CodingStore()
 
-    def write_manifest(self, **fields):
-        path = os.path.join(self.tmp.name, "build_request.json")
-        manifest = {"version": "3.0", "project_name": "cards", "queue": [{"task_id": "T1", "status": "done"}],
-                    "repo": {"mode": "self", "slug": SLUG, "default_branch": "main"}}
-        manifest.update(fields)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
-        return path
+    def add_project(self, **settings):
+        """SLUG as a coding.db project, named `cards`."""
+        self.store.add_project(SLUG, "someone", **settings)
 
     async def run_main(self, *argv):
         """Returns (exit code, everything printed)."""
@@ -224,9 +224,9 @@ class SetupTestCase(unittest.IsolatedAsyncioTestCase):
 
 class TestAFreshRepository(SetupTestCase):
     async def test_a_vite_app_is_set_up_and_its_first_deployment_followed(self):
-        manifest = self.write_manifest()
+        self.add_project()
 
-        code, out = await self.run_main("--manifest", manifest)
+        code, out = await self.run_main("--project", SLUG)
 
         self.assertEqual(code, 0, out)
         self.assertEqual(self.github.pages["build_type"], "workflow")
@@ -244,34 +244,37 @@ class TestAFreshRepository(SetupTestCase):
         self.assertFalse([w for w in self.github.writes() if "dispatches" in w[1]],
                          "the workflow's own push runs it")
 
-    async def test_the_manifest_gets_its_deploy_block_and_nothing_else_changes(self):
-        manifest = self.write_manifest()
-        with open(manifest, encoding="utf-8") as f:
-            before = json.load(f)
+    async def test_the_project_gets_github_pages_as_its_deploy_backend_and_nothing_else_changes(self):
+        self.add_project(check_command="make check")
+        before = self.store.project(SLUG)
 
-        await self.run_main("--manifest", manifest)
+        code, out = await self.run_main("--project", "cards")
 
-        with open(manifest, encoding="utf-8") as f:
-            after = json.load(f)
-        self.assertEqual(after.pop("deploy"), {"backend": "github_pages"})
-        self.assertEqual(after, before, "an old `self` repo mode must not be migrated by this write")
+        self.assertEqual(code, 0, out)
+        after = self.store.project(SLUG)
+        self.assertEqual((after.pop("deploy_backend"), after.pop("deploy_environment")), ("github_pages", "github-pages"))
+        self.assertEqual({key: value for key, value in after.items() if key != "updated_at"},
+                         {key: value for key, value in before.items()
+                          if key not in ("deploy_backend", "deploy_environment", "updated_at")})
+        self.assertIn("set its deploy backend to `github_pages`", out)
 
     async def test_running_it_again_changes_nothing(self):
-        manifest = self.write_manifest()
-        await self.run_main("--manifest", manifest)
+        self.add_project()
+        await self.run_main("--project", SLUG)
         self.github.calls.clear()
 
-        code, out = await self.run_main("--manifest", manifest)
+        code, out = await self.run_main("--project", SLUG)
 
         self.assertEqual(code, 0, out)
         self.assertEqual(self.github.writes(), [])
         self.assertIn("is up to date", out)
         self.assertIn("on, source GitHub Actions", out)
+        self.assertIn("its deploy backend is `github_pages`", out)
 
     async def test_a_dry_run_only_looks(self):
-        manifest = self.write_manifest()
+        self.add_project()
 
-        code, out = await self.run_main("--manifest", manifest, "--dry-run")
+        code, out = await self.run_main("--project", SLUG, "--dry-run")
 
         self.assertEqual(code, 0, out)
         self.assertEqual(self.github.writes(), [])
@@ -279,15 +282,16 @@ class TestAFreshRepository(SetupTestCase):
         self.assertIn("would switch GitHub Pages on", out)
         self.assertIn("│ name: Deploy to GitHub Pages", out)
         self.assertNotIn("would start", out, "the commit it would make runs the workflow by itself")
-        with open(manifest, encoding="utf-8") as f:
-            self.assertNotIn("deploy", json.load(f))
+        self.assertIn("would set its deploy backend to `github_pages`", out)
+        self.assertEqual(self.store.project(SLUG)["deploy_backend"], "none")
 
-    async def test_a_repo_without_a_manifest_needs_only_its_slug(self):
+    async def test_a_repo_alone_needs_only_its_slug(self):
         code, out = await self.run_main("--repo", SLUG, "--no-wait")
 
         self.assertEqual(code, 0, out)
         self.assertIsNotNone(self.workflow())
-        self.assertNotIn("Manifest", out)
+        self.assertNotIn("coding.db", out)
+        self.assertFalse(self.store.exists(), "a repository set up alone leaves coding.db alone")
         self.assertEqual(self.watcher.targets, [], "--no-wait doesn't wait")
 
 
@@ -477,20 +481,32 @@ class TestRefusals(SetupTestCase):
         self.assertIn("gh auth refresh -h github.com -s workflow", out)
 
     async def test_backends_it_cannot_set_up_are_named_before_github_is_asked(self):
-        for deploy, expected in (({"backend": "github_deployment", "environment": "production"}, "isn't automated"),
-                                 ({"backend": "none"}, "asked not to be deployed")):
-            with self.subTest(deploy=deploy):
-                code, out = await self.run_main("--manifest", self.write_manifest(deploy=deploy))
-                self.assertEqual(code, 1)
-                self.assertIn(expected, out)
+        self.add_project(deploy_backend="github_deployment", deploy_environment="production")
+
+        code, out = await self.run_main("--project", SLUG)
+
+        self.assertEqual(code, 1)
+        self.assertIn("isn't automated", out)
+        self.assertEqual(self.github.calls, [])
+
+    async def test_a_project_that_isnt_in_coding_db_says_how_to_add_it(self):
+        self.add_project()
+
+        code, out = await self.run_main("--project", "example/other")
+
+        self.assertEqual(code, 2)
+        self.assertIn("isn't a project in this host's coding.db", out)
+        self.assertIn("scripts/coding_admin.py project add", out)
         self.assertEqual(self.github.calls, [])
 
     async def test_usage_errors(self):
-        for argv in ((), ("--repo", "not-a-slug"), ("--repo", SLUG, "--timeout", "0"),
-                     ("--manifest", os.path.join(self.tmp.name, "missing.json"))):
+        for argv in ((), ("--repo", "not-a-slug"), ("--repo", SLUG, "--timeout", "0"), ("--project", "cards")):
             with self.subTest(argv=argv):
                 code, _ = await self.run_main(*argv)
                 self.assertEqual(code, 2)
+        with self.assertRaises(SystemExit) as stopped, redirect_stderr(io.StringIO()):
+            await self.module.main(["--project", SLUG, "--repo", SLUG])
+        self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(self.github.calls, [])
 
 

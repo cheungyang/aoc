@@ -229,7 +229,7 @@ class TestEveryTemplateHasItsPrompt(unittest.TestCase):
 
     def test_the_graphs_keep_their_own_prompts(self):
         """A path slip in PROMPT_FOLDERS would make the checks below pass vacuously for the graphs."""
-        self.assertLessEqual({"coding", "content_creation"}, {folder.parent.name for folder in PROMPT_FOLDERS[1:]})
+        self.assertLessEqual({"content_creation", "voice"}, {folder.parent.name for folder in PROMPT_FOLDERS[1:]})
 
     def test_each_template_is_rendered_by_exactly_one_prompt_class_of_its_folder(self):
         classes = _prompt_classes()

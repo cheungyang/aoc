@@ -3,7 +3,9 @@
 Every store on memory.db (the session store and checkpointer, JobManager, the
 inbox, the gate log, the schedule state) finds its file through
 `Config().memory_db_path`: the real `sessions/memory.db` unless MEMORY_DB_PATH
-is set. scripts/coding_tick.py defaults to `sessions/coding_tick_errors.json`.
+is set. The coding graph's store finds coding.db the same way, through
+`Config().coding_db_path` (CODING_DB_PATH), and its tick's pause file is
+`sessions/coding_tick.paused` unless CODING_TICK_PAUSE_FILE is set.
 Without redirection, any test that builds one of these without an explicit
 path writes to production — which is how 89 `<MagicMock ...>` jobs ended up
 stuck in `running` in the real jobs table.
@@ -31,7 +33,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from core.runtime.foundation import jobs as _jobs_mod  # noqa: E402
 
 _ORIGINALS = {
-    "tick_env": os.environ.get("AOC_TICK_ERROR_CACHE"),
     "memory_db_env": os.environ.get("MEMORY_DB_PATH"),
 }
 
@@ -43,11 +44,12 @@ def _redirect(setenv, sessions_dir: str) -> None:
     # Config().memory_db_path, which every store on memory.db reads.
     setenv("MEMORY_DB_PATH", os.path.join(sessions_dir, "memory.db"))
 
-    setenv("AOC_TICK_ERROR_CACHE", os.path.join(sessions_dir, "coding_tick_errors.json"))
     # The coding tick's host switch reads a pause file under the real sessions/;
     # a host that happens to be paused must not change what the tests see.
     setenv("CODING_TICK_PAUSE_FILE", os.path.join(sessions_dir, "coding_tick.paused"))
     setenv("CODING_TICK_ENABLED", "1")
+    # The coding graph's coding.db (Config().coding_db_path).
+    setenv("CODING_DB_PATH", os.path.join(sessions_dir, "coding.db"))
     # The learning loop's hooks (core/learning/events.py) write on a worker thread,
     # which could outlive the test and its tmp_path. Off, unless a test turns them on.
     setenv("LEARNING_OBSERVE", "0")
@@ -71,10 +73,6 @@ bootstrap.wire()
 
 def pytest_unconfigure(config):
     _jobs_mod.JobManager._instance = None
-    if _ORIGINALS["tick_env"] is None:
-        os.environ.pop("AOC_TICK_ERROR_CACHE", None)
-    else:
-        os.environ["AOC_TICK_ERROR_CACHE"] = _ORIGINALS["tick_env"]
     if _ORIGINALS["memory_db_env"] is None:
         os.environ.pop("MEMORY_DB_PATH", None)
     else:
