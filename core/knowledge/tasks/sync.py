@@ -16,46 +16,61 @@ def get_pkm_dir() -> str:
     return Config().pkm_dir
 
 
+# Where tasks live under the PKM: (folder, source type, directory names skipped at any depth).
+# This is the one definition of scope. The sync indexes exactly these files, so they are
+# what task_query can see, and task_update edits a file only when `task_source_type` says
+# the sync indexes it. Add a folder here and query, update and the sync's gate all follow.
+TASK_ROOTS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("ticktick", "ticktick", ("backup", ".git")),
+    ("vault", "vault", (".git", ".obsidian", "assets")),
+)
+
+
+def task_root_dirs(pkm_dir: str) -> List[str]:
+    """The folders the sync scans, as paths under `pkm_dir`."""
+    return [os.path.join(pkm_dir, folder) for folder, _, _ in TASK_ROOTS]
+
+
+def _is_task_file(name: str) -> bool:
+    return name.endswith(".md") and not name.startswith(".")
+
+
 def scan_markdown_files(pkm_dir: str) -> List[Tuple[str, str, str]]:
     """
-    Finds all target markdown files in ~/pkm/ticktick and ~/pkm/vault.
+    Finds every markdown file under TASK_ROOTS.
     Returns a list of tuples: (full_file_path, relative_path, source_type).
     """
     target_files = []
-    
-    # 1. Scan ticktick directory
-    ticktick_dir = os.path.join(pkm_dir, "ticktick")
-    if os.path.isdir(ticktick_dir):
-        for root, dirs, files in os.walk(ticktick_dir):
-            # Skip backup directory
-            if "backup" in dirs:
-                dirs.remove("backup")
-            if ".git" in dirs:
-                dirs.remove(".git")
+    for folder, source_type, skipped in TASK_ROOTS:
+        root_dir = os.path.join(pkm_dir, folder)
+        if not os.path.isdir(root_dir):
+            continue
+        for root, dirs, files in os.walk(root_dir):
+            dirs[:] = [d for d in dirs if d not in skipped]
             for file in files:
-                if file.endswith(".md") and not file.startswith("."):
+                if _is_task_file(file):
                     full_p = os.path.join(root, file)
                     rel_p = os.path.relpath(full_p, pkm_dir)
-                    target_files.append((full_p, rel_p, "ticktick"))
-
-    # 2. Scan vault directory
-    vault_dir = os.path.join(pkm_dir, "vault")
-    if os.path.isdir(vault_dir):
-        for root, dirs, files in os.walk(vault_dir):
-            # Skip non-markdown assets / system dirs
-            if ".git" in dirs:
-                dirs.remove(".git")
-            if ".obsidian" in dirs:
-                dirs.remove(".obsidian")
-            if "assets" in dirs:
-                dirs.remove("assets")
-            for file in files:
-                if file.endswith(".md") and not file.startswith("."):
-                    full_p = os.path.join(root, file)
-                    rel_p = os.path.relpath(full_p, pkm_dir)
-                    target_files.append((full_p, rel_p, "vault"))
-
+                    target_files.append((full_p, rel_p, source_type))
     return target_files
+
+
+def task_source_type(pkm_dir: str, path: str) -> Optional[str]:
+    """The source type of `path` when the sync indexes it, else None.
+
+    The same rules as `scan_markdown_files`, asked of one file. Symlinks are
+    resolved first, so a link inside a task folder can't point a writer outside it.
+    """
+    pkm_root = os.path.realpath(os.path.expanduser(pkm_dir))
+    full = os.path.realpath(path)
+    if not _is_task_file(os.path.basename(full)):
+        return None
+    for folder, source_type, skipped in TASK_ROOTS:
+        root = os.path.realpath(os.path.join(pkm_root, folder))
+        if full.startswith(root.rstrip(os.sep) + os.sep):
+            below = os.path.relpath(full, root).split(os.sep)[:-1]
+            return None if any(part in skipped for part in below) else source_type
+    return None
 
 
 def process_file(

@@ -133,6 +133,7 @@ def extract_dates(content: str) -> Dict[str, Optional[str]]:
     due = DATE_DUE_REGEX.search(content)
     scheduled = DATE_SCHEDULED_REGEX.search(content)
     created = DATE_CREATED_REGEX.search(content)
+    start = DATE_START_REGEX.search(content)
 
     return {
         "completed_date": completed.group(1) if completed else None,
@@ -140,6 +141,7 @@ def extract_dates(content: str) -> Dict[str, Optional[str]]:
         "due_date": due.group(1) if due else None,
         "scheduled_date": scheduled.group(1) if scheduled else None,
         "created_date": created.group(1) if created else None,
+        "start_date": start.group(1) if start else None,
     }
 
 
@@ -209,6 +211,8 @@ def parse_task_line(
     If auto_assign_id is True and the task has no ID, assigns an AOC ID and
     returns the updated line in the second tuple element.
     """
+    from core.knowledge.tasks.recurrence import extract_recurrence
+
     m = TASK_LINE_REGEX.match(line)
     if not m:
         return None, None
@@ -217,9 +221,10 @@ def parse_task_line(
     check_char = m.group(2).lower()
     raw_content = m.group(3)
 
-    # Map status. In progress ("/") is still open work, so it counts as todo.
-    if check_char in (" ", "/"):
+    if check_char == " ":
         status = "todo"
+    elif check_char == "/":
+        status = "in_progress"
     elif check_char == "x":
         status = "completed"
     elif check_char == "-":
@@ -240,6 +245,7 @@ def parse_task_line(
             id_type = "aoc"
 
     dates = extract_dates(raw_content)
+    recurrence = extract_recurrence(raw_content)
     priority_emoji, priority_rank = extract_priority(raw_content)
     tags = extract_tags(raw_content)
     title = clean_title(raw_content)
@@ -252,11 +258,13 @@ def parse_task_line(
         "priority": priority_emoji,
         "priority_rank": priority_rank,
         "tags": tags,
+        "start_date": dates["start_date"],
         "scheduled_date": dates["scheduled_date"],
         "due_date": dates["due_date"],
         "completed_date": dates["completed_date"],
         "dropped_date": dates["dropped_date"],
         "created_date": dates["created_date"],
+        "recurrence": recurrence,
         "source": source_path,
         "source_type": source_type,
         "line_number": line_number,

@@ -12,9 +12,22 @@ import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.storage.base import Store
+from core.storage.base import Store, load_schema
 from core.storage.util import decode_json
 from core.config.settings import Config
+
+OPEN_STATUSES = ("todo", "in_progress")
+VALID_STATUSES = ("todo", "in_progress", "completed", "dropped")
+
+_OLD_INDEXES = (
+    "idx_tasks_status",
+    "idx_tasks_priority_rank",
+    "idx_tasks_start_date",
+    "idx_tasks_due_date",
+    "idx_tasks_scheduled_date",
+    "idx_tasks_source",
+    "idx_tasks_updated_date",
+)
 
 
 def compute_content_hash(task: Dict[str, Any]) -> str:
@@ -26,14 +39,22 @@ def compute_content_hash(task: Dict[str, Any]) -> str:
         str(task.get("priority", "")),
         str(task.get("priority_rank", 99)),
         tags_str,
+        str(task.get("start_date", "")),
         str(task.get("scheduled_date", "")),
         str(task.get("due_date", "")),
         str(task.get("completed_date", "")),
         str(task.get("dropped_date", "")),
+        str(task.get("recurrence", "")),
         str(task.get("source", "")),
         str(task.get("line_number", 0)),
     ])
     return hashlib.md5(raw_str.encode("utf-8")).hexdigest()
+
+
+def _sql_statements(ddl: str) -> List[str]:
+    """Splits a simple DDL schema file into individual executable statements."""
+    lines = [line for line in ddl.splitlines() if not line.strip().startswith("--")]
+    return [stmt.strip() for stmt in "\n".join(lines).split(";") if stmt.strip()]
 
 
 class TasksStore(Store):
@@ -49,6 +70,56 @@ class TasksStore(Store):
 
     def default_path(self) -> str:
         return Config().tasks_db_path
+
+    def _create(self, conn: sqlite3.Connection, **identifiers: str) -> None:
+        """Creates the schema, migrating an older `tasks` table in place if needed.
+
+        SQLite cannot modify a CHECK constraint via ALTER TABLE, so an existing
+        table lacking `start_date`, `recurrence`, or `'in_progress'` in its status
+        constraint is rebuilt in one transaction while preserving existing rows.
+        """
+        migrated = self._migrate_tasks_table(conn)
+        super()._create(conn, **identifiers)
+        if migrated:
+            has_fts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_fts'"
+            ).fetchone()
+            if has_fts:
+                conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')")
+
+    def _migrate_tasks_table(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        if row is None:
+            return False
+
+        ddl = row[0] or ""
+        old_cols = [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+        needs_migration = (
+            "start_date" not in old_cols
+            or "recurrence" not in old_cols
+            or "'in_progress'" not in ddl
+        )
+        if not needs_migration:
+            return False
+
+        for trigger in ("tasks_ai", "tasks_ad", "tasks_au"):
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        conn.execute("DROP TABLE IF EXISTS tasks_fts")
+        for idx in _OLD_INDEXES:
+            conn.execute(f"DROP INDEX IF EXISTS {idx}")
+
+        conn.execute("ALTER TABLE tasks RENAME TO _tasks_migration_old")
+        for stmt in _sql_statements(load_schema("tasks")):
+            conn.execute(stmt)
+
+        new_cols = [r[1] for r in conn.execute("PRAGMA table_info(tasks)")]
+        common = [c for c in new_cols if c in old_cols]
+        col_list = ", ".join(common)
+        conn.execute(f"INSERT INTO tasks ({col_list}) SELECT {col_list} FROM _tasks_migration_old")
+        conn.execute("DROP TABLE _tasks_migration_old")
+        return True
 
     def upsert_tasks(self, tasks: List[Dict[str, Any]], *,
                      conn: Optional[sqlite3.Connection] = None) -> Dict[str, int]:
@@ -87,11 +158,13 @@ class TasksStore(Store):
                     t.get("priority"),
                     t.get("priority_rank", 99),
                     tags_json,
+                    t.get("start_date"),
                     t.get("scheduled_date"),
                     t.get("due_date"),
                     t.get("completed_date"),
                     t.get("dropped_date"),
                     t.get("created_date"),
+                    t.get("recurrence"),
                     t["source"],
                     t["source_type"],
                     t["line_number"],
@@ -111,11 +184,13 @@ class TasksStore(Store):
                         t.get("priority"),
                         t.get("priority_rank", 99),
                         tags_json,
+                        t.get("start_date"),
                         t.get("scheduled_date"),
                         t.get("due_date"),
                         t.get("completed_date"),
                         t.get("dropped_date"),
                         t.get("created_date"),
+                        t.get("recurrence"),
                         t["source"],
                         t["source_type"],
                         t["line_number"],
@@ -135,9 +210,9 @@ class TasksStore(Store):
                 c.executemany("""
                 INSERT INTO tasks (
                     id, title, raw_title, status, priority, priority_rank, tags,
-                    scheduled_date, due_date, completed_date, dropped_date, created_date,
-                    source, source_type, line_number, raw_line, content_hash, updated_date
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    start_date, scheduled_date, due_date, completed_date, dropped_date, created_date,
+                    recurrence, source, source_type, line_number, raw_line, content_hash, updated_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, insert_rows)
 
             if update_rows:
@@ -149,11 +224,13 @@ class TasksStore(Store):
                     priority = ?,
                     priority_rank = ?,
                     tags = ?,
+                    start_date = ?,
                     scheduled_date = ?,
                     due_date = ?,
                     completed_date = ?,
                     dropped_date = ?,
                     created_date = ?,
+                    recurrence = ?,
                     source = ?,
                     source_type = ?,
                     line_number = ?,
@@ -184,9 +261,25 @@ class TasksStore(Store):
                 c.executemany("DELETE FROM tasks WHERE id = ?", [(tid,) for tid in to_delete])
         return len(to_delete)
 
+    def prune_file(self, source: str, current_task_ids: List[str], *,
+                   conn: Optional[sqlite3.Connection] = None) -> int:
+        """Deletes records belonging to `source` whose IDs are not in `current_task_ids`."""
+        with self.connect(conn) as c:
+            db_ids = {
+                row["id"]
+                for row in self.select("tasks", {"source": source}, columns=("id",), conn=c)
+            }
+            to_delete = db_ids - set(current_task_ids)
+            if to_delete:
+                c.executemany(
+                    "DELETE FROM tasks WHERE source = ? AND id = ?",
+                    [(source, tid) for tid in to_delete],
+                )
+        return len(to_delete)
+
     def search(
         self,
-        status: Optional[str] = "todo",
+        status: Optional[str] = "open",
         tags: Optional[List[str]] = None,
         priority: Optional[str] = None,
         min_priority: Optional[str] = None,
@@ -205,14 +298,19 @@ class TasksStore(Store):
     ) -> List[Dict[str, Any]]:
         """
         Flexible query method to filter tasks with rich conditions.
-        When compact=True (default), returns only essential task fields (id, title, status, priority, due_date, scheduled_date, tags, source).
+        `status` accepts 'open' ('todo' + 'in_progress'), 'todo', 'in_progress', 'completed', 'dropped', or 'all'.
+        When compact=True (default), returns essential task fields.
         """
         where_clauses = []
         params = []
 
         if status and status.lower() != "all":
-            where_clauses.append("status = ?")
-            params.append(status.lower())
+            s = status.lower()
+            if s == "open":
+                where_clauses.append("status IN ('todo', 'in_progress')")
+            else:
+                where_clauses.append("status = ?")
+                params.append(s)
 
         if priority:
             where_clauses.append("priority = ?")
@@ -288,8 +386,10 @@ class TasksStore(Store):
                     "title": d.get("title"),
                     "status": d.get("status"),
                     "priority": d.get("priority"),
+                    "start_date": d.get("start_date"),
                     "due_date": d.get("due_date"),
                     "scheduled_date": d.get("scheduled_date"),
+                    "recurrence": d.get("recurrence"),
                     "tags": d.get("tags"),
                     "source": d.get("source"),
                 })
@@ -311,13 +411,22 @@ class TasksStore(Store):
             status_counts = {row["status"]: row["count"] for row in rows}
 
             rows = self.query("SELECT priority, count(*) as count FROM tasks "
-                              "WHERE status = 'todo' AND priority IS NOT NULL GROUP BY priority", conn=c)
+                              "WHERE status IN ('todo', 'in_progress') AND priority IS NOT NULL GROUP BY priority",
+                              conn=c)
             priority_counts = {row["priority"]: row["count"] for row in rows}
 
-            overdue_count = self.query("SELECT count(*) as count FROM tasks WHERE status = 'todo' AND due_date < ?",
-                                       (today_str,), conn=c)[0]["count"]
-            today_scheduled_count = self.count("tasks", {"status": "todo", "scheduled_date": today_str}, conn=c)
-            today_due_count = self.count("tasks", {"status": "todo", "due_date": today_str}, conn=c)
+            overdue_count = self.query(
+                "SELECT count(*) as count FROM tasks WHERE status IN ('todo', 'in_progress') AND due_date < ?",
+                (today_str,), conn=c,
+            )[0]["count"]
+            today_scheduled_count = self.query(
+                "SELECT count(*) as count FROM tasks WHERE status IN ('todo', 'in_progress') AND scheduled_date = ?",
+                (today_str,), conn=c,
+            )[0]["count"]
+            today_due_count = self.query(
+                "SELECT count(*) as count FROM tasks WHERE status IN ('todo', 'in_progress') AND due_date = ?",
+                (today_str,), conn=c,
+            )[0]["count"]
 
         return {
             "total_tasks": sum(status_counts.values()),

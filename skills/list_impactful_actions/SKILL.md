@@ -7,7 +7,7 @@ Find the most impactful things to do for the day, week, or quarter from this wee
 
 ## Rules
 - Today's briefing (the morning findings, or `day_briefing()`) holds this week's focus, this year's active projects by priority with their top open tasks, and the tasks due or slipping, with every day count computed. Work from it; don't redo those reads or the date math.
-- For more of a project's tasks, use `task_query` (`action="search"`, `status="todo"`, `tags=[<alias>]`); for other projects or years, `project_query`. Never search the filesystem for tasks. Use `filesystem` `read` only for a path the briefing or the databases returned.
+- For more of a project's tasks, use `task_query` (`action="search"`, `status="open"`, `tags=[<alias>]`); for other projects or years, `project_query`. Never search the filesystem for tasks. Use `filesystem` `read` only for a path the briefing or the databases returned.
 - Priority icons: 🔺 Highest, ⏫ High, 🔼 Medium, 🔽 Low, ⏬ Lowest. Categories come with each project (the briefing and `project_query` return them); a project with none is work. Tags: `#a/` actions; `#p/` projects (the alias in a project note's frontmatter); `#c/` a year's prioritized commitment (e.g. `#c/⏫2026`).
 
 ## Workflow

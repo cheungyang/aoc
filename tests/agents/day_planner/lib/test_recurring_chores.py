@@ -176,6 +176,10 @@ class TestChoresDue(PlanningCase):
                                                   "Pay the rent 🔁 every month 📅 2026-02-30"])
         self.assertEqual([c.title for c in chores.due_today], ["Water the plants"])
 
+    def test_in_progress_recurring_chore_stays_pending(self):
+        self.task("- [/] Renew gym pass 🔁 every month 📅 2026-10-16")
+        self.assertIn("Renew gym pass", [c.title for c in self.report().due_today])
+
 
 class TestNoChores(PlanningCase):
 

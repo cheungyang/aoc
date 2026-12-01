@@ -31,7 +31,7 @@ MATCH_RATIO = 0.85
 
 _PENDING_SQL = f"""
 SELECT raw_title, priority, due_date, scheduled_date FROM tasks
-WHERE status = 'todo' AND raw_title LIKE '%{RECURRENCE}%'
+WHERE status IN ('todo', 'in_progress') AND raw_title LIKE '%{RECURRENCE}%'
 """
 _DONE_SQL = f"""
 SELECT raw_title, due_date, scheduled_date, completed_date FROM tasks

@@ -12,7 +12,7 @@ from core.knowledge.tasks.sync import sync_tasks
 @tool
 def task_query(
     action: str = "search",
-    status: str = "todo",
+    status: str = "open",
     query: str = "",
     tags: Optional[List[str]] = None,
     priority: str = "",
@@ -31,14 +31,14 @@ def task_query(
 
     Supported Actions:
     - 'search': Searches and filters tasks by status, tags, priority, dates, or keywords.
-        Optional args: 'status' ('todo'|'completed'|'dropped'|'all'), 'query', 'tags' (e.g. ['p/aoc']),
+        Optional args: 'status' ('open'|'todo'|'in_progress'|'completed'|'dropped'|'all'), 'query', 'tags' (e.g. ['p/aoc']),
         'priority' ('🔺'|'⏫'|'🔼'|'🔽'|'⏬'), 'min_priority', 'due_before', 'due_after', 'scheduled_date',
         'source' (path substring), 'limit'.
     - 'get': Retrieves full task details for a given 'task_id'.
         Requires: 'task_id'.
     - 'stats': Returns summary statistics on tasks (overdue count, scheduled today, priority breakdown).
     - 'sql': Executes a custom read-only SELECT SQL query against tasks.db.
-        Requires: 'sql' (e.g., "SELECT title, due_date FROM tasks WHERE status='todo' AND due_date IS NOT NULL").
+        Requires: 'sql' (e.g., "SELECT title, due_date FROM tasks WHERE status IN ('todo', 'in_progress') AND due_date IS NOT NULL").
         Returns at most 'limit' rows whatever the query's own LIMIT, so pass a 'limit' that covers it.
     - 'sync': Triggers an immediate synchronization from Obsidian markdown files into tasks.db.
 
@@ -47,7 +47,7 @@ def task_query(
 
     Args:
         action: The action to perform ('search', 'get', 'stats', 'sql', 'sync'). Defaults to 'search'.
-        status: Task status filter ('todo', 'completed', 'dropped', 'all'). Defaults to 'todo'.
+        status: Task status filter ('open', 'todo', 'in_progress', 'completed', 'dropped', 'all'). Defaults to 'open' (both 'todo' and 'in_progress').
         query: Keyword to search within task title, tags, or source file path.
         tags: List of tags to filter by (e.g. ['p/aoc', 'a/learn']).
         priority: Specific priority emoji to match ('🔺', '⏫', '🔼', '🔽', '⏬').

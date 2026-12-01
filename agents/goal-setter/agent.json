@@ -46,7 +46,8 @@
             ]
         },
         "project_query": {},
-        "task_query": {}
+        "task_query": {},
+        "task_update": {}
     },
     "skills": {
         "coach_project": {

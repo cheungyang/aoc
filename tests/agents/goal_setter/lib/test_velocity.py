@@ -86,7 +86,7 @@ class TestTaskLines(unittest.TestCase):
     def test_open_tasks_most_urgent_first(self):
         tasks = [
             {"title": "later", "status": "todo", "priority": "🔼", "priority_rank": 3},
-            {"title": "urgent", "status": "todo", "priority": "🔺", "priority_rank": 1, "due_date": "2026-10-10"},
+            {"title": "urgent", "status": "in_progress", "priority": "🔺", "priority_rank": 1, "due_date": "2026-10-10"},
             {"title": "no priority", "status": "todo", "priority_rank": 99},
             {"title": "done", "status": "completed"},
         ]
@@ -94,6 +94,7 @@ class TestTaskLines(unittest.TestCase):
         self.assertEqual(lines, ["🔺 urgent (due 2026-10-10, overdue)", "🔼 later", "no priority"])
         self.assertEqual(hidden, 0)
         self.assertEqual(open_task_lines(tasks, TODAY, limit=1), (["🔺 urgent (due 2026-10-10, overdue)"], 2))
+        self.assertEqual((task_stats(tasks, TODAY).open, task_stats(tasks, TODAY).overdue), (3, 1))
 
     def test_recent_completions_newest_first(self):
         tasks = [done("2026-10-01", "older"), done("2026-10-09", "newer"), done("2026-08-01", "too old")]

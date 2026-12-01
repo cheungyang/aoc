@@ -16,11 +16,11 @@ from core.storage.tasks import TasksStore
 from core.config.settings import Config
 
 COLUMNS = [
-    "id", "title", "raw_title", "status", "priority", "priority_rank", "tags", "scheduled_date", "due_date",
-    "completed_date", "dropped_date", "created_date", "source", "source_type", "line_number", "raw_line",
-    "content_hash", "updated_date",
+    "id", "title", "raw_title", "status", "priority", "priority_rank", "tags", "start_date", "scheduled_date",
+    "due_date", "completed_date", "dropped_date", "created_date", "recurrence", "source", "source_type",
+    "line_number", "raw_line", "content_hash", "updated_date",
 ]
-COMPACT = ["id", "title", "status", "priority", "due_date", "scheduled_date", "tags", "source"]
+COMPACT = ["id", "title", "status", "priority", "start_date", "due_date", "scheduled_date", "recurrence", "tags", "source"]
 
 
 def _task(tid, title="Task", status="todo", **fields):
@@ -63,11 +63,51 @@ class TestSchema(TasksCase):
             self.store.init(conn)
             self.assertEqual([r[1] for r in conn.execute("PRAGMA table_info(tasks)")], COLUMNS)
         self.assertEqual({n for n in self.names("index") if not n.startswith("sqlite_")}, {
-            "idx_tasks_status", "idx_tasks_priority_rank", "idx_tasks_due_date", "idx_tasks_scheduled_date",
-            "idx_tasks_source", "idx_tasks_updated_date",
+            "idx_tasks_status", "idx_tasks_priority_rank", "idx_tasks_start_date", "idx_tasks_due_date",
+            "idx_tasks_scheduled_date", "idx_tasks_source", "idx_tasks_updated_date",
         })
         self.assertEqual("tasks_fts" in self.names("table"), FTS5)
         self.assertEqual(self.names("trigger"), {"tasks_ai", "tasks_ad", "tasks_au"} if FTS5 else set())
+
+    def test_init_migrates_legacy_table_in_place_preserving_rows(self):
+        with self.store.connect() as conn:
+            conn.executescript("""
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    raw_title TEXT,
+                    status TEXT NOT NULL CHECK(status IN ('todo', 'completed', 'dropped')),
+                    priority TEXT,
+                    priority_rank INTEGER DEFAULT 99,
+                    tags TEXT,
+                    scheduled_date TEXT,
+                    due_date TEXT,
+                    completed_date TEXT,
+                    dropped_date TEXT,
+                    created_date TEXT,
+                    source TEXT NOT NULL,
+                    source_type TEXT NOT NULL CHECK(source_type IN ('ticktick', 'vault')),
+                    line_number INTEGER NOT NULL,
+                    raw_line TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    updated_date TEXT NOT NULL
+                );
+                INSERT INTO tasks VALUES (
+                    'old1', 'Keep me', 'Keep me', 'todo', '⏫', 2, '["p/aoc"]',
+                    NULL, '2026-12-01', NULL, NULL, NULL,
+                    'vault/Inbox.md', 'vault', 3, '- [ ] Keep me', 'h1', '2026-11-01T00:00:00'
+                );
+            """)
+        self.store.init()
+        with self.store.connect() as conn:
+            self.assertEqual([r[1] for r in conn.execute("PRAGMA table_info(tasks)")], COLUMNS)
+        self.assertEqual(self.store.get_task("old1")["title"], "Keep me")
+        self.assertIsNone(self.store.get_task("old1")["start_date"])
+        self.assertIsNone(self.store.get_task("old1")["recurrence"])
+        # New status 'in_progress' and new columns are accepted after migration.
+        self.store.upsert_tasks([_task("wip1", "In flight", status="in_progress", start_date="2026-11-30", recurrence="every week")])
+        wip = self.store.get_task("wip1")
+        self.assertEqual((wip["status"], wip["start_date"], wip["recurrence"]), ("in_progress", "2026-11-30", "every week"))
 
     def test_without_fts5_the_table_is_still_created(self):
         real = base.load_schema
@@ -116,6 +156,15 @@ class TestTasksStore(TasksCase):
         self.assertEqual([t["id"] for t in self.store.search(status="all")], ["t1"])
         self.assertEqual(self.store.prune_deleted(["t1"]), 0)
 
+    def test_prune_file_only_removes_stale_rows_from_that_source(self):
+        self.store.upsert_tasks([
+            _task("a1", source="vault/A.md"),
+            _task("a2", source="vault/A.md"),
+            _task("b1", source="vault/B.md"),
+        ])
+        self.assertEqual(self.store.prune_file("vault/A.md", ["a1"]), 1)
+        self.assertEqual({t["id"] for t in self.store.search(status="all")}, {"a1", "b1"})
+
     def test_search_over_a_read_only_connection(self):
         self.store.upsert_tasks([_task(f"t{i:02d}", priority_rank=12 - i, tags=["p/aoc"]) for i in range(12)])
         with self.store.read_only() as conn:
@@ -127,17 +176,35 @@ class TestTasksStore(TasksCase):
             self.assertEqual([t["id"] for t in compact][:2], ["t11", "t10"])
             self.assertEqual((len(compact), list(compact[0])), (10, COMPACT))
 
+    def test_search_distinguishes_open_todo_and_in_progress(self):
+        self.store.upsert_tasks([
+            _task("t1", status="todo"),
+            _task("t2", status="in_progress"),
+            _task("t3", status="completed"),
+            _task("t4", status="dropped"),
+        ])
+        self.assertEqual({t["id"] for t in self.store.search()}, {"t1", "t2"})
+        self.assertEqual({t["id"] for t in self.store.search(status="open")}, {"t1", "t2"})
+        self.assertEqual({t["id"] for t in self.store.search(status="todo")}, {"t1"})
+        self.assertEqual({t["id"] for t in self.store.search(status="in_progress")}, {"t2"})
+
     def test_stats_count_what_is_overdue_and_what_is_for_today(self):
         today = date.today()
         self.store.upsert_tasks([
             _task("late", due_date=(today - timedelta(days=1)).isoformat(), priority="🔺"),
-            _task("due", due_date=today.isoformat()),
+            _task("wip_due", status="in_progress", due_date=today.isoformat(), priority="⏫"),
             _task("planned", scheduled_date=today.isoformat()),
             _task("done", "Done", "completed", due_date=(today - timedelta(days=3)).isoformat()),
         ])
         stats = self.store.stats()
-        self.assertEqual(stats, {"total_tasks": 4, "status": {"todo": 3, "completed": 1}, "priority_todo": {"🔺": 1},
-                                 "overdue_todo": 1, "today_scheduled": 1, "today_due": 1})
+        self.assertEqual(stats, {
+            "total_tasks": 4,
+            "status": {"todo": 2, "in_progress": 1, "completed": 1},
+            "priority_todo": {"🔺": 1, "⏫": 1},
+            "overdue_todo": 1,
+            "today_scheduled": 1,
+            "today_due": 1,
+        })
 
     def test_read_sql_caps_the_rows_and_returns_an_error_instead_of_raising(self):
         self.store.upsert_tasks([_task(f"t{i}") for i in range(5)])

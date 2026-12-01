@@ -59,8 +59,9 @@ class TestTaskParser(unittest.TestCase):
         self.assertEqual(extract_priority("Task with no priority"), (None, 99))
 
     def test_extract_dates(self):
-        raw = "Task ⏳ 2026-02-15 📅 2026-02-20 ✅ 2026-02-18 ❌ 2026-02-19 ➕ 2026-02-01"
+        raw = "Task 🛫 2026-02-10 ⏳ 2026-02-15 📅 2026-02-20 ✅ 2026-02-18 ❌ 2026-02-19 ➕ 2026-02-01"
         dates = extract_dates(raw)
+        self.assertEqual(dates["start_date"], "2026-02-10")
         self.assertEqual(dates["scheduled_date"], "2026-02-15")
         self.assertEqual(dates["due_date"], "2026-02-20")
         self.assertEqual(dates["completed_date"], "2026-02-18")
@@ -98,7 +99,7 @@ class TestTaskParser(unittest.TestCase):
         self.assertEqual(updated2, line_existing)
 
     def test_parse_task_line_complete(self):
-        raw = "- [x] [Design PRD - Google Docs](https://docs.google.com/123) #p/aoc #a/write 🔺 📅 2026-03-01 ✅ 2026-02-28 %%[ticktick_id:: tt123]%%"
+        raw = "- [x] [Design PRD - Google Docs](https://docs.google.com/123) #p/aoc #a/write 🔺 🔁 every month 🛫 2026-02-20 📅 2026-03-01 ✅ 2026-02-28 %%[ticktick_id:: tt123]%%"
         task, updated_line = parse_task_line(raw, 10, "ticktick/Inbox.md", "ticktick")
 
         self.assertIsNotNone(task)
@@ -109,17 +110,21 @@ class TestTaskParser(unittest.TestCase):
         self.assertEqual(task["priority"], "🔺")
         self.assertEqual(task["priority_rank"], 1)
         self.assertEqual(task["tags"], ["p/aoc", "a/write"])
+        self.assertEqual(task["start_date"], "2026-02-20")
         self.assertEqual(task["due_date"], "2026-03-01")
         self.assertEqual(task["completed_date"], "2026-02-28")
+        self.assertEqual(task["recurrence"], "every month")
         self.assertEqual(task["line_number"], 10)
         self.assertEqual(task["source"], "ticktick/Inbox.md")
 
-    def test_in_progress_tasks_are_open(self):
+    def test_in_progress_tasks_have_in_progress_status(self):
         self.assertTrue(is_task_line("- [/] Draft the plan"))
-        task, _ = parse_task_line("- [/] Draft the plan 📅 2026-10-20", 3, "vault/projects/x.md")
-        self.assertEqual(task["status"], "todo")
+        task, _ = parse_task_line("- [/] Draft the plan 🛫 2026-10-15 📅 2026-10-20", 3, "vault/projects/x.md")
+        self.assertEqual(task["status"], "in_progress")
         self.assertEqual(task["title"], "Draft the plan")
+        self.assertEqual(task["start_date"], "2026-10-15")
         self.assertEqual(task["due_date"], "2026-10-20")
+        self.assertIsNone(task["recurrence"])
 
     def test_trailing_urls_leave_the_title(self):
         cases = {

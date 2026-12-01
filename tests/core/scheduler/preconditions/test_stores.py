@@ -43,6 +43,16 @@ class TestStorePreconditions(TmpDirCase):
         conn.close()
         self.assertTrue(untriaged.evaluate(ctx()))
 
+    def test_task_list_non_empty_includes_in_progress(self):
+        db = self._tasks_db([
+            ("in_progress", None, "[]"),
+            ("completed", None, "[]"),
+        ])
+        todo = build_precondition({"type": "task_list_non_empty", "db_path": db})
+        untriaged = build_precondition({"type": "task_list_non_empty", "filter": "untriaged", "db_path": db})
+        self.assertTrue(todo.evaluate(ctx()))
+        self.assertTrue(untriaged.evaluate(ctx()))
+
     def test_task_list_missing_db(self):
         path = self.abs("none.db")
         p = build_precondition(

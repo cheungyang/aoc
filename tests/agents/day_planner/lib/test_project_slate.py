@@ -116,3 +116,7 @@ class TestDueTasks(PlanningCase):
         self.assertEqual(report.issues[0].problem, "1 line not recognized")
         self.assertEqual(report.issues[0].lines, ["Pay the rent 📅 2026-02-30"])
         self.assertEqual([(read.records, read.skipped) for read in report.reads], [(1, 1)])
+
+    def test_in_progress_tasks_count_as_open(self):
+        self.task("- [/] Finish slide deck ⏫ 📅 2026-10-16")
+        self.assertEqual(self.lines(), ["⏫ Finish slide deck: due today"])

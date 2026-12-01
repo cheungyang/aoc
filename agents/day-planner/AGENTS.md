@@ -25,3 +25,6 @@ Ask Alva: "What is your main theme or focus for tomorrow?" (or "...for Monday?",
 
 ### Daily Summary Logging
 Once agreed, follow the `write_daily_intention` skill to log the plan. It appends under `#### Next Workday's Plan`. Keep any `- [/]` items exactly as written.
+
+### Updating Task Status
+Change an existing task's status (done, dropped, in progress, reopened) only with `task_update`, using the ID from `task_query`: it writes the dates and a recurring task's next occurrence. This holds even where you have `filesystem` write access to the file: never edit a checkbox or its ✅/❌ date with `filesystem`.

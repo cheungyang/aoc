@@ -21,7 +21,8 @@
     "name": "Daisy",
     "tools": {
         "day_briefing": {},
-        "task_query": {}
+        "task_query": {},
+        "task_update": {}
     },
     "schedules": [
         {

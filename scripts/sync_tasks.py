@@ -16,12 +16,12 @@ project_root = os.path.dirname(script_dir)
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from core.knowledge.tasks.sync import sync_tasks, get_pkm_dir
+from core.knowledge.tasks.sync import sync_tasks, get_pkm_dir, task_root_dirs
 from core.storage.tasks import TasksStore
 
 
 def has_work(ctx):
-    """Scheduler gate: tasks come only from ~/pkm/ticktick and ~/pkm/vault.
+    """Scheduler gate: tasks come only from the sync's folders (TASK_ROOTS: ~/pkm/ticktick and ~/pkm/vault).
 
     Unchanged markdown there means the database already matches it. Deletions
     count too — they change the parent directory's mtime.
@@ -34,7 +34,7 @@ def has_work(ctx):
         return True, "tasks.db does not exist yet"
     pkm_dir = get_pkm_dir()
     changed = first_changed_path(
-        [os.path.join(pkm_dir, "ticktick"), os.path.join(pkm_dir, "vault")],
+        task_root_dirs(pkm_dir),
         ctx.last_success_at,
         suffixes=(".md",),
     )

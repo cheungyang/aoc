@@ -96,7 +96,7 @@ def due_tasks(tasks: sqlite3.Connection, today: date, report: Report) -> List[st
     horizon = today + timedelta(days=DUE_SOON_DAYS)
     rows = tasks.execute(
         "SELECT raw_title, priority, priority_rank, due_date, scheduled_date, tags FROM tasks "
-        f"WHERE status = 'todo' AND raw_title NOT LIKE '%{RECURRENCE}%' "
+        f"WHERE status IN ('todo', 'in_progress') AND raw_title NOT LIKE '%{RECURRENCE}%' "
         "AND ((due_date IS NOT NULL AND due_date <= ?) OR (scheduled_date IS NOT NULL AND scheduled_date <= ?))",
         (horizon.isoformat(), today.isoformat()),
     ).fetchall()
@@ -153,7 +153,7 @@ def _open_tasks(tasks: sqlite3.Connection, project: Project) -> List[sqlite3.Row
         params.append(f'%"{alias.lstrip("#")}"%')
     rows = tasks.execute(
         "SELECT raw_title, priority, due_date, scheduled_date FROM tasks "
-        f"WHERE status = 'todo' AND raw_title NOT LIKE '%{RECURRENCE}%' AND ({' OR '.join(clauses)}) "
+        f"WHERE status IN ('todo', 'in_progress') AND raw_title NOT LIKE '%{RECURRENCE}%' AND ({' OR '.join(clauses)}) "
         f"ORDER BY {_OPEN_TASK_ORDER}",
         params,
     ).fetchall()

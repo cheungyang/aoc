@@ -47,7 +47,10 @@ class TaskListNonEmpty(Precondition):
         store = TasksStore(self.config.get("db_path"))
         try:
             with store.read_only() as conn:
-                rows = store.select("tasks", {"status": "todo"}, columns=("priority", "tags"), conn=conn)
+                rows = store.query(
+                    "SELECT priority, tags FROM tasks WHERE status IN ('todo', 'in_progress')",
+                    conn=conn,
+                )
         except StoreMissing:
             return WorkDecision(False, f"task store {store.path} does not exist")
 

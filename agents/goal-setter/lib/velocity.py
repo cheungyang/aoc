@@ -99,7 +99,7 @@ def task_stats(tasks: Iterable[Dict[str, Any]], today: date) -> TaskStats:
     last_done, last_title = None, ""
     for task in tasks:
         status = task.get("status")
-        if status == "todo":
+        if status in ("todo", "in_progress"):
             open_tasks.append(task)
         elif status == "dropped":
             dropped += 1
@@ -138,7 +138,7 @@ def unreadable_dates(tasks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     unreadable = []
     for task in tasks:
         status = task.get("status")
-        field = "due_date" if status == "todo" else "completed_date" if status == "completed" else None
+        field = "due_date" if status in ("todo", "in_progress") else "completed_date" if status == "completed" else None
         value = task.get(field) if field else None
         if value and parse_day(value) is None:
             unreadable.append(task)
@@ -148,7 +148,7 @@ def unreadable_dates(tasks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def open_task_lines(tasks: Iterable[Dict[str, Any]], today: date, limit: int = OPEN_TASKS_SHOWN) -> Tuple[List[str], int]:
     """The open tasks, most urgent first ('⏫ Title (due 2026-10-20, overdue)'), and how many weren't shown."""
     open_tasks = sorted(
-        (t for t in tasks if t.get("status") == "todo"),
+        (t for t in tasks if t.get("status") in ("todo", "in_progress")),
         key=lambda t: (
             t.get("priority_rank") or 99,
             t.get("due_date") or "9999",

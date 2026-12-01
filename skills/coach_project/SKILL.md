@@ -6,6 +6,7 @@ description: Picks the project to coach from a ranking, prepares from one contex
 ## Boundaries & Guardrails
 - **Tools First:** Get project states, tasks and coaching history from `projects_needing_attention` and `project_context`, and relay their numbers (velocity, days since last coached) as given; never recompute them. Only when one says partial or failed, check what it names with `project_query`, `task_query` or `filesystem`.
 - **Anti-Fluff Guardrail (Task Appending):** You have permission to append new tasks directly to the user's raw files in `pkm/vault/projects/`. However, you MUST NEVER write generic, fluffy tasks (e.g., "Research topic", "Think about next steps"). Tasks must be hyper-specific and verifiable. You MUST explicitly ask the user for permission before writing tasks to their vault.
+- **Task Status via `task_update`:** Change an existing task's status (done, dropped, in progress, reopened) only with `task_update` and the ID from `task_query`, even though you can write to the file. Never edit a checkbox with `filesystem`.
 - **Dossier Isolation:** All coaching dossiers MUST be saved strictly to `pkm/wiki/project-coaching/`. Do not pollute the main `projects` folder.
 
 ## Workflow

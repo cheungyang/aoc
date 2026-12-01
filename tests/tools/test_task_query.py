@@ -62,6 +62,26 @@ class TestTaskQueryTool(unittest.TestCase):
                 "source_type": "ticktick",
                 "line_number": 8,
                 "raw_line": "- [x] Review team newsletter 🔽 ✅ 2026-08-05"
+            },
+            {
+                "id": "tt_003",
+                "title": "Draft Q4 architecture doc",
+                "raw_title": "Draft Q4 architecture doc #p/aoc ⏫ 🛫 2026-08-18",
+                "status": "in_progress",
+                "priority": "⏫",
+                "priority_rank": 2,
+                "tags": ["p/aoc"],
+                "start_date": "2026-08-18",
+                "scheduled_date": None,
+                "due_date": None,
+                "completed_date": None,
+                "dropped_date": None,
+                "created_date": None,
+                "recurrence": None,
+                "source": "vault/projects/AOC.md",
+                "source_type": "vault",
+                "line_number": 20,
+                "raw_line": "- [/] Draft Q4 architecture doc #p/aoc ⏫ 🛫 2026-08-18 %% aoc_id tt_003 %%"
             }
         ]
         store.upsert_tasks(tasks)
@@ -72,10 +92,22 @@ class TestTaskQueryTool(unittest.TestCase):
 
     def test_search_action(self):
         with execution_context(agent_id="day-planner"):
-            # Search todo tasks
+            # Default search ('open') returns both todo and in_progress
+            res_open = task_query.func(action="search")
+            self.assertIn("tt_001", res_open)
+            self.assertIn("tt_003", res_open)
+            self.assertNotIn("tt_002", res_open)
+
+            # Search strictly todo tasks
             res = task_query.func(action="search", status="todo")
             self.assertIn("tt_001", res)
+            self.assertNotIn("tt_003", res)
             self.assertNotIn("tt_002", res)
+
+            # Search strictly in_progress tasks
+            res_wip = task_query.func(action="search", status="in_progress")
+            self.assertIn("tt_003", res_wip)
+            self.assertNotIn("tt_001", res_wip)
 
             # Search by tag
             res_tag = task_query.func(action="search", status="all", tags=["p/team"])
@@ -106,7 +138,7 @@ class TestTaskQueryTool(unittest.TestCase):
     def test_stats_action(self):
         with execution_context(agent_id="day-planner"):
             res = task_query.func(action="stats")
-        self.assertIn('"total_tasks": 2', res)
+        self.assertIn('"total_tasks": 3', res)
 
     def test_sql_action(self):
         with execution_context(agent_id="day-planner"):
